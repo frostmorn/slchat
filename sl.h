@@ -309,12 +309,15 @@ struct Client {
     Uuid        last_im_from;   bool have_last_im;
     Uuid        last_lure;      bool have_lure;
     std::vector<Known> known;
+    std::vector<Known> friends;
 
     int         verbose;
     bool        logging_out;
     double      logout_deadline;
     bool        done;
 };
+
+extern void (*g_output_cb)(const std::string& line);
 
 /* client.cpp */
 double now_s();

@@ -29,14 +29,22 @@ double now_s()
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
+void (*g_output_cb)(const std::string& line) = NULL;
+
 static void say_line(const char* fmt, ...)
 {
+    char buf[4096];
     va_list ap;
     va_start(ap, fmt);
-    vprintf(fmt, ap);
+    vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    putchar('\n');
-    fflush(stdout);
+    std::string s(buf);
+    if (g_output_cb) {
+        g_output_cb(s);
+    } else {
+        printf("%s\n", s.c_str());
+        fflush(stdout);
+    }
 }
 
 #define VLOG(cl, ...) do { if ((cl)->verbose) { printf("[v] "); say_line(__VA_ARGS__); } } while (0)
@@ -222,6 +230,29 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
     cl->login_handle = ((uint64_t)val_int(val_get(&v, "region_x")) << 32) |
                         (uint64_t)val_int(val_get(&v, "region_y"));
     cl->cur.handle   = cl->login_handle;
+
+    const Val* bl = val_get(&v, "buddy-list");
+    if (!bl) bl = val_get(&v, "buddy_list");
+    if (bl && bl->t == Val::ARR) {
+        for (size_t i = 0; i < bl->vals.size(); i++) {
+            const Val* b = &bl->vals[i];
+            Uuid id;
+            std::string id_str = val_str(val_get(b, "buddy_id"));
+            if (id_str.empty()) id_str = val_str(val_get(b, "id"));
+            std::string name = val_str(val_get(b, "buddy_name"));
+            if (name.empty()) {
+                std::string first = val_str(val_get(b, "first_name"));
+                std::string last = val_str(val_get(b, "last_name"));
+                if (!first.empty()) name = first + (last.empty() ? "" : " " + last);
+            }
+            if (uuid_parse(id_str.c_str(), &id)) {
+                if (name.empty()) name = uuid_str(id);
+                cl->friends.push_back({id, name});
+                known_add(cl, id, name);
+            }
+        }
+    }
+
     *message = val_str(val_get(&v, "message"));
     return true;
 }
@@ -1054,6 +1085,7 @@ static void print_help()
     say_line("/accept           accept the last teleport offer");
     say_line("/home             teleport home");
     say_line("/who              people seen so far");
+    say_line("/friendlist       list friends");
     say_line("/where            current region and position");
     say_line("/quit             log out");
 }
@@ -1117,6 +1149,14 @@ void client_command(Client* cl, const std::string& raw)
         if (cl->known.empty()) say_line("* nobody seen yet");
         for (size_t i = 0; i < cl->known.size(); i++)
             say_line("  %s  %s", uuid_str(cl->known[i].id).c_str(), clean(cl->known[i].name).c_str());
+    }
+    else if (cmd == "/friendlist" || cmd == "/friends" || cmd == "/friend") {
+        if (cl->friends.empty()) say_line("* no friends in friend list");
+        else {
+            say_line("* friends (%zu):", cl->friends.size());
+            for (size_t i = 0; i < cl->friends.size(); i++)
+                say_line("  %s  %s", uuid_str(cl->friends[i].id).c_str(), clean(cl->friends[i].name).c_str());
+        }
     }
     else if (cmd == "/where") {
         say_line("* %s <%.0f, %.0f, %.0f>", clean(cl->cur.sim_name).c_str(), cl->pos[0], cl->pos[1], cl->pos[2]);

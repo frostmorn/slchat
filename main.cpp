@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <poll.h>
 #include <termios.h>
+#include <ncurses.h>
 
 static volatile sig_atomic_t g_sigint = 0;
 
@@ -47,6 +48,31 @@ static void usage()
 "  -v                verbose protocol log\n"
 "password: taken from $SL_PASSWORD, otherwise prompted (never put it on the command line)\n",
         stderr);
+}
+
+static WINDOW* g_chat_win = NULL;
+static std::string g_input_buf;
+
+static void redraw_input()
+{
+    int h, w;
+    getmaxyx(stdscr, h, w);
+    move(h - 1, 0);
+    clrtoeol();
+    printw("> %s", g_input_buf.c_str());
+    refresh();
+}
+
+static void ncurses_output(const std::string& line)
+{
+    if (g_chat_win) {
+        wprintw(g_chat_win, "%s\n", line.c_str());
+        wrefresh(g_chat_win);
+        redraw_input();
+    } else {
+        printf("%s\n", line.c_str());
+        fflush(stdout);
+    }
 }
 
 int main(int argc, char** argv)
@@ -91,7 +117,7 @@ int main(int argc, char** argv)
             if (!new_hash.empty() && new_hash != mfa_hash)
                 fprintf(stderr, "note: server issued an MFA hash; pass --mfa-hash %s to skip the token next time\n",
                         new_hash.c_str());
-            if (!message.empty()) printf("%s\n", message.c_str());
+            if (!message.empty()) fprintf(stderr, "%s\n", message.c_str());
             break;
         }
         if (!new_hash.empty()) mfa_hash = new_hash;
@@ -110,45 +136,82 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    printf("logged in as %s %s (%s)\n", cl->first.c_str(), cl->last.c_str(),
+    g_output_cb = ncurses_output;
+
+    initscr();
+    cbreak();
+    noecho();
+    keypad(stdscr, TRUE);
+
+    int h, w;
+    getmaxyx(stdscr, h, w);
+    g_chat_win = newwin(h - 1, w, 0, 0);
+    scrollok(g_chat_win, TRUE);
+
+    wprintw(g_chat_win, "logged in as %s %s (%s)\n", cl->first.c_str(), cl->last.c_str(),
            uuid_str(cl->agent_id).c_str());
-    printf("type /help for commands, /quit to log out\n");
-    fflush(stdout);
+    wprintw(g_chat_win, "type /help for commands, /quit to log out\n");
+    wrefresh(g_chat_win);
+    redraw_input();
+
     client_connect(cl);
 
-    /* ---- main loop: stdin + udp sockets, http is pumped from client_tick ---- */
-    bool stdin_open = true;
-    std::string linebuf;
+    /* ---- main loop: ncurses input + udp sockets, http is pumped from client_tick ---- */
     while (!cl->done) {
         if (g_sigint && !cl->logging_out) client_logout(cl);
 
-        struct pollfd pf[3];
-        int n = 0, si = -1;
-        if (stdin_open) { pf[n].fd = 0; pf[n].events = POLLIN; pf[n].revents = 0; si = n++; }
+        struct pollfd pf[2];
+        int n = 0;
         if (cl->cur.open) { pf[n].fd = cl->cur.fd; pf[n].events = POLLIN; pf[n].revents = 0; n++; }
         if (cl->nxt.open) { pf[n].fd = cl->nxt.fd; pf[n].events = POLLIN; pf[n].revents = 0; n++; }
-        poll(pf, (nfds_t)n, 50);
 
-        if (si >= 0 && (pf[si].revents & (POLLIN | POLLHUP))) {
-            char buf[1024];
-            ssize_t r = read(0, buf, sizeof buf);
-            if (r <= 0) { stdin_open = false; client_logout(cl); }
-            else {
-                linebuf.append(buf, (size_t)r);
-                size_t nl;
-                while ((nl = linebuf.find('\n')) != std::string::npos) {
-                    std::string line = linebuf.substr(0, nl);
-                    linebuf.erase(0, nl + 1);
+        timeout(50);
+        int ch = getch();
+        if (ch != ERR) {
+            if (ch == '\n' || ch == '\r') {
+                if (!g_input_buf.empty()) {
+                    std::string line = g_input_buf;
+                    g_input_buf.clear();
+                    redraw_input();
                     client_command(cl, line);
                 }
-                if (linebuf.size() > 8192) linebuf.clear();
+            }
+            else if (ch == KEY_BACKSPACE || ch == 127 || ch == '\b' || ch == 8) {
+                if (!g_input_buf.empty()) {
+                    g_input_buf.pop_back();
+                    redraw_input();
+                }
+            }
+            else if (ch >= 32 && ch < 127) {
+                g_input_buf.push_back((char)ch);
+                redraw_input();
+            }
+            else if (ch == KEY_RESIZE) {
+                endwin();
+                refresh();
+                clear();
+                getmaxyx(stdscr, h, w);
+                if (g_chat_win) delwin(g_chat_win);
+                g_chat_win = newwin(h - 1, w, 0, 0);
+                scrollok(g_chat_win, TRUE);
+                touchwin(g_chat_win);
+                wrefresh(g_chat_win);
+                redraw_input();
             }
         }
 
+        poll(pf, (nfds_t)n, 0);
         client_recv(cl, &cl->cur);
         client_recv(cl, &cl->nxt);
         client_tick(cl);
     }
+
+    if (g_chat_win) {
+        delwin(g_chat_win);
+        g_chat_win = NULL;
+    }
+    g_output_cb = NULL;
+    endwin();
 
     client_shutdown(cl);
     delete cl;
