@@ -1312,18 +1312,78 @@ static void on_coarse_location(Client* cl, Rd* r)
     rd_u16(r); // You
     rd_u16(r); // Prey
     int agent_count = rd_u8(r);
-    cl->region_avatars.clear();
+
+    std::vector<Uuid> current;
+    std::vector<Loc> positions;
+
     for (int i = 0; i < agent_count && !r->err; i++) {
         Uuid id = rd_uuid(r);
         if (uuid_is_zero(id)) continue;
-        float pos[3] = {128.0f, 128.0f, 30.0f};
+        Loc pos = {128, 128, 8};
         if (i < (int)locs.size()) {
-            pos[0] = (float)locs[i].x;
-            pos[1] = (float)locs[i].y;
-            pos[2] = (float)locs[i].z * 4.0f;
+          pos = locs[i];
         }
-        region_avatar_update(cl, id, "", pos);
+        current.push_back(id);
+        positions.push_back(pos);
+    } 
+ 
+    if (r->err) return;
+
+    // Remove avatars no longer present in this simulator snapshot.
+    for (size_t i = 0; i < cl->region_avatars.size(); ) {
+        bool present = false;
+        for (size_t j = 0; j < current.size(); j++) {
+            if (uuid_eq(cl->region_avatars[i].id, current[j])) {
+                present = true;
+                break;
+            }
+        }
+
+        if (!present) {
+            say_line("* %s left the region",
+                     clean(cl->region_avatars[i].name).c_str());
+            cl->region_avatars.erase(cl->region_avatars.begin() + (long)i);
+       } else {
+            i++;
+        }
     }
+
+    // Add new avatars and update existing positions.
+    for (size_t i = 0; i < current.size(); i++) {
+        Uuid id = current[i];
+        bool existed = false;
+        std::string name = uuid_str(id);
+
+        for (size_t j = 0; j < cl->region_avatars.size(); j++) {
+            if (uuid_eq(cl->region_avatars[j].id, id)) {
+                existed = true;
+                break;
+            }
+        }
+
+        // Prefer a previously resolved name.
+        for (size_t j = 0; j < cl->known.size(); j++) {
+            if (uuid_eq(cl->known[j].id, id)) {
+                name = cl->known[j].name;
+                break;
+            }
+        }
+
+        float pos[3] = {
+            (float)positions[i].x,
+            (float)positions[i].y,
+            (float)positions[i].z * 4.0f
+        };
+
+        region_avatar_update(cl, id, "", pos);
+
+        if (!existed) {
+            say_line("* %s appeared in the region", clean(name).c_str());
+        }
+    }
+
+    // Resolve names for newly discovered avatars.
+    check_and_fetch_names(cl);
 }
 
 static void on_map_block(Client* cl, Rd* r)
