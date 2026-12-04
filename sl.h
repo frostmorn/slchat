@@ -264,6 +264,13 @@ struct Circuit {
 
 struct Known { Uuid id; std::string name; };
 struct Friend { Uuid id; std::string name; bool online; };
+struct Landmark {
+    std::string name;
+    std::string location;
+    Uuid        asset_id;
+    Uuid        region_id;
+    float       pos[3];
+};
 struct RegionAvatar {
     Uuid id;
     std::string name;
@@ -279,7 +286,7 @@ struct FriendCompare {
 
 enum TpState { TP_IDLE, TP_MAPLOOKUP, TP_REQUESTED, TP_ARRIVING };
 
-enum { HK_SEED = 1, HK_EQ = 2, HK_FRIENDS = 3, HK_NAMES = 4 };
+enum { HK_SEED = 1, HK_EQ = 2, HK_FRIENDS = 3, HK_NAMES = 4, HK_INVENTORY = 5 };
 
 struct HttpReq {
     CURL*        easy;
@@ -303,9 +310,11 @@ struct Client {
 
     /* http side */
     CURLM*      multi;
-    HttpReq     seed, eq, friends_req, names_req;
+    HttpReq     seed, eq, friends_req, names_req, inventory_req;
     std::string eq_url;
     std::string names_url;
+    std::string inventory_url;
+    Uuid        inventory_root_id;
     bool        names_use_ids;
     bool        eq_have_ack;
     int64_t     eq_ack;
@@ -328,6 +337,7 @@ struct Client {
     std::vector<Known> known;
     std::vector<Friend> friends;
     std::vector<RegionAvatar> region_avatars;
+    std::vector<Landmark> landmarks;
 
     int         verbose;
     bool        logging_out;

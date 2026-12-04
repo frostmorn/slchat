@@ -122,7 +122,7 @@ static void do_tab_completion(Client* cl)
     if (prefix[0] == '/') {
         static const char* cmds[] = {
             "/say", "/shout", "/whisper", "/im", "/r", "/tp", "/tpto", "/tprequest", "/tpcrowd", "/accept",
-            "/home", "/who", "/nearby", "/friendlist", "/friends", "/friend", "/where",
+            "/home", "/who", "/nearby", "/friendlist", "/friends", "/friend", "/lmark", "/where",
             "/quit", "/help"
         };
         for (size_t i = 0; i < sizeof(cmds)/sizeof(cmds[0]); i++) {
@@ -140,6 +140,13 @@ static void do_tab_completion(Client* cl)
     }
     for (size_t i = 0; i < cl->friends.size(); i++) {
         std::string name = cl->friends[i].name;
+        if (name.compare(0, prefix.size(), prefix) == 0 ||
+            lower(name).compare(0, prefix.size(), lower(prefix)) == 0) {
+            candidates.push_back(name);
+        }
+    }
+    for (size_t i = 0; i < cl->landmarks.size(); i++) {
+        std::string name = cl->landmarks[i].name;
         if (name.compare(0, prefix.size(), prefix) == 0 ||
             lower(name).compare(0, prefix.size(), lower(prefix)) == 0) {
             candidates.push_back(name);

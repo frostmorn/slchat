@@ -160,6 +160,9 @@ static void xr_bool(std::string& o, const char* k, bool v)
 
 static void load_friends(Client* cl);
 static void save_friends(Client* cl);
+static void load_landmarks(Client* cl);
+static void save_landmarks(Client* cl);
+static void parse_inventory_val(Client* cl, const Val* val, size_t* added, bool in_landmarks_folder = false);
 
 static std::string val_dump(const Val* v)
 {
@@ -281,6 +284,8 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
     body += "<member><name>options</name><value><array><data>"
             "<value><string>adult_compliant</string></value>"
             "<value><string>buddy-list</string></value>"
+            "<value><string>inventory-root</string></value>"
+            "<value><string>inventory-skeleton</string></value>"
             "</data></array></value></member>";
     body += "</struct></value></param></params></methodCall>";
 
@@ -379,6 +384,18 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
     }
 
     load_friends(cl);
+    load_landmarks(cl);
+
+    const Val* inv_root = val_get(&v, "inventory-root");
+    if (inv_root && inv_root->t == Val::ARR && !inv_root->vals.empty()) {
+        const Val* root_map = &inv_root->vals[0];
+        const Val* fid = val_get(root_map, "folder_id");
+        if (fid && fid->t == Val::STR) {
+            uuid_parse(fid->s.c_str(), &cl->inventory_root_id);
+            VLOG(cl, "inventory root folder id: %s", uuid_str(cl->inventory_root_id).c_str());
+        }
+    }
+
     *message = val_str(val_get(&v, "message"));
     return true;
 }
@@ -612,6 +629,7 @@ static void http_start(Client* cl, HttpReq* r, int kind, const std::string& url,
         else if (kind == HK_EQ) kstr = "EQ";
         else if (kind == HK_FRIENDS) kstr = "FRIENDS";
         else if (kind == HK_NAMES) kstr = "NAMES";
+        else if (kind == HK_INVENTORY) kstr = "INVENTORY";
         printf("[v] HTTP OUT [kind %s] %s URL: %s\nBODY:\n%s\n", kstr, is_get ? "GET" : "POST", url.c_str(), body.c_str());
         fflush(stdout);
     }
@@ -642,7 +660,7 @@ static void seed_fetch(Client* cl, const std::string& url)
 {
     if (url.empty()) return;
     http_start(cl, &cl->seed, HK_SEED, url,
-               "<llsd><array><string>EventQueueGet</string><string>Friends</string><string>BuddyList</string><string>GetFriendList</string><string>MapAgentFriends</string><string>AvatarNameLookup</string><string>GetDisplayNames</string></array></llsd>", 30);
+               "<llsd><array><string>EventQueueGet</string><string>Friends</string><string>BuddyList</string><string>GetFriendList</string><string>MapAgentFriends</string><string>AvatarNameLookup</string><string>GetDisplayNames</string><string>FetchInventoryDescendents</string><string>FetchInventoryDescendents2</string><string>FetchInventory</string><string>FetchInventory2</string></array></llsd>", 30);
 }
 
 static void friends_fetch(Client* cl, const std::string& url)
@@ -824,6 +842,138 @@ static void on_friends(Client* cl, long status, const std::string& resp)
     }
 }
 
+static void inventory_fetch(Client* cl, const std::string& url)
+{
+    if (url.empty() || cl->inventory_req.active) return;
+    std::string root_id_str = uuid_is_zero(cl->inventory_root_id) ? uuid_str(cl->agent_id) : uuid_str(cl->inventory_root_id);
+    std::string body = "<llsd><map><key>folders</key><array><map>"
+                       "<key>folder_id</key><uuid>" + root_id_str + "</uuid>"
+                       "<key>owner_id</key><uuid>" + uuid_str(cl->agent_id) + "</uuid>"
+                       "<key>fetch_folders</key><boolean>1</boolean>"
+                       "<key>fetch_items</key><boolean>1</boolean>"
+                       "</map></array></map></llsd>";
+    http_start(cl, &cl->inventory_req, HK_INVENTORY, url, body, 30);
+}
+
+static bool parse_landmark_asset_text(const char* buffer, size_t buffer_size, Uuid* region_id, float pos[3])
+{
+    unsigned int version = 0;
+    int chars_read = 0;
+    int chars_read_total = 0;
+    int count = sscanf(buffer, "Landmark version %u\n%n", &version, &chars_read);
+    chars_read_total += chars_read;
+    if (count != 1 || chars_read_total >= (int)buffer_size) return false;
+
+    if (version == 1) {
+        double px = 128, py = 128, pz = 30;
+        count = sscanf(buffer + chars_read_total, "position %lf %lf %lf\n%n", &px, &py, &pz, &chars_read);
+        if (count == 3) {
+            pos[0] = (float)px;
+            pos[1] = (float)py;
+            pos[2] = (float)pz;
+            return true;
+        }
+    } else if (version == 2) {
+        char reg_str[256];
+        count = sscanf(buffer + chars_read_total, "region_id %254s\n%n", reg_str, &chars_read);
+        chars_read_total += chars_read;
+        if (count != 1) return false;
+        uuid_parse(reg_str, region_id);
+
+        double lx = 128, ly = 128, lz = 30;
+        count = sscanf(buffer + chars_read_total, "local_pos %lf %lf %lf\n%n", &lx, &ly, &lz, &chars_read);
+        if (count == 3) {
+            pos[0] = (float)lx;
+            pos[1] = (float)ly;
+            pos[2] = (float)lz;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void parse_inventory_val(Client* cl, const Val* val, size_t* added, bool in_landmarks_folder)
+{
+    if (!val) return;
+    if (val->t == Val::MAP) {
+        std::string name;
+        std::string asset_id;
+        std::string folder_name;
+        bool is_landmark = in_landmarks_folder;
+        for (size_t i = 0; i < val->keys.size(); i++) {
+            const std::string& k = val->keys[i];
+            const Val* v = &val->vals[i];
+            if (k == "name" && v->t == Val::STR) {
+                name = v->s;
+                std::string n_low = lower(name);
+                if (n_low == "landmarks" || n_low == "favorites" || n_low == "my landmarks") {
+                    folder_name = name;
+                }
+            }
+            else if ((k == "asset_id" || k == "item_id") && v->t == Val::STR) asset_id = v->s;
+            else if (k == "type" || k == "asset_type" || k == "inv_type") {
+                if ((v->t == Val::INT && (v->i == 3 || v->i == 0)) || (v->t == Val::STR && (v->s == "3" || lower(v->s) == "landmark" || lower(v->s) == "item"))) {
+                    is_landmark = true;
+                }
+            }
+        }
+
+        bool child_in_landmarks = in_landmarks_folder || (!folder_name.empty());
+        for (size_t i = 0; i < val->keys.size(); i++) {
+            const std::string& k = val->keys[i];
+            const Val* v = &val->vals[i];
+            if (k == "items" || k == "categories" || k == "folders" || k == "descendents") {
+                parse_inventory_val(cl, v, added, child_in_landmarks);
+            } else if (k != "name" && k != "asset_id" && k != "item_id" && k != "type" && k != "asset_type" && k != "inv_type") {
+                parse_inventory_val(cl, v, added, child_in_landmarks);
+            }
+        }
+
+        if (is_landmark && !name.empty() && lower(name) != "landmarks" && lower(name) != "favorites" && lower(name) != "my landmarks") {
+            std::string loc = asset_id.empty() ? (name + "/128/128/30") : asset_id;
+            Uuid aid = {};
+            if (!asset_id.empty()) uuid_parse(asset_id.c_str(), &aid);
+            bool found = false;
+            for (size_t k = 0; k < cl->landmarks.size(); k++) {
+                if (lower(cl->landmarks[k].name) == lower(name)) {
+                    cl->landmarks[k].location = loc;
+                    cl->landmarks[k].asset_id = aid;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                Landmark lm;
+                lm.name = name;
+                lm.location = loc;
+                lm.asset_id = aid;
+                memset(&lm.region_id, 0, sizeof lm.region_id);
+                lm.pos[0] = 128; lm.pos[1] = 128; lm.pos[2] = 30;
+                cl->landmarks.push_back(lm);
+                (*added)++;
+            }
+        }
+    } else if (val->t == Val::ARR) {
+        for (size_t i = 0; i < val->vals.size(); i++) {
+            parse_inventory_val(cl, &val->vals[i], added, in_landmarks_folder);
+        }
+    }
+}
+
+static void on_inventory(Client* cl, long status, const std::string& resp)
+{
+    VLOG(cl, "inventory response status %ld, len %zu, resp: %s", status, resp.size(), resp.c_str());
+    if (status != 200) return;
+    Val v;
+    if (!llsd_parse(resp, &v)) return;
+    size_t added = 0;
+    parse_inventory_val(cl, &v, &added, false);
+    if (added > 0) {
+        save_landmarks(cl);
+        VLOG(cl, "loaded %zu new landmarks from inventory capability (total: %zu)", added, cl->landmarks.size());
+    }
+}
+
 static void eq_poll(Client* cl)
 {
     if (cl->eq_url.empty() || cl->eq.active) return;
@@ -971,6 +1121,15 @@ static void on_seed(Client* cl, long status, const std::string& resp)
             check_and_fetch_names(cl);
             ok = true;
         }
+        std::string inv_url = val_str(val_get(&v, "FetchInventoryDescendents2"));
+        if (inv_url.empty()) inv_url = val_str(val_get(&v, "FetchInventoryDescendents"));
+        if (inv_url.empty()) inv_url = val_str(val_get(&v, "FetchInventory2"));
+        if (!inv_url.empty()) {
+            VLOG(cl, "inventory fetch cap found: %s", inv_url.c_str());
+            cl->inventory_url = inv_url;
+            inventory_fetch(cl, inv_url);
+            ok = true;
+        }
         if (ok) return;
     }
     say_line("* no event queue capability (HTTP %ld): teleport will not work", status);
@@ -1029,6 +1188,7 @@ static void http_pump(Client* cl)
         else if (cl->eq.active && cl->eq.easy == easy) r = &cl->eq;
         else if (cl->friends_req.active && cl->friends_req.easy == easy) r = &cl->friends_req;
         else if (cl->names_req.active && cl->names_req.easy == easy) r = &cl->names_req;
+        else if (cl->inventory_req.active && cl->inventory_req.easy == easy) r = &cl->inventory_req;
         if (!r) continue;
         long status = 0;
         curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
@@ -1041,6 +1201,7 @@ static void http_pump(Client* cl)
             else if (kind == HK_EQ) kstr = "EQ";
             else if (kind == HK_FRIENDS) kstr = "FRIENDS";
             else if (kind == HK_NAMES) kstr = "NAMES";
+            else if (kind == HK_INVENTORY) kstr = "INVENTORY";
             printf("[v] HTTP IN [kind %s] status: %ld (curl: %d) len: %zu\nRESP:\n%s\n",
                    kstr, status, (int)rc, resp.size(), resp.c_str());
             fflush(stdout);
@@ -1050,6 +1211,7 @@ static void http_pump(Client* cl)
         else if (kind == HK_EQ) on_eq(cl, rc, status, resp);
         else if (kind == HK_FRIENDS) on_friends(cl, rc == CURLE_OK ? status : 0, resp);
         else if (kind == HK_NAMES) on_names(cl, rc == CURLE_OK ? status : 0, resp);
+        else if (kind == HK_INVENTORY) on_inventory(cl, rc == CURLE_OK ? status : 0, resp);
     }
 }
 
@@ -1062,6 +1224,12 @@ static const char* chat_verb(int type)
     if (type == CHAT_WHISPER) return " whispers";
     if (type == CHAT_SHOUT)   return " shouts";
     return "";
+}
+
+// Server sends periodical ping checks, we can use that to refetch data
+static void on_ping_check(Client *cl, Circuit* c, Rd* r){
+        Buf b; put_u8(b, rd_u8(r));
+        send_msg(c, MSG_CompletePingCheck, b, false);
 }
 
 static void on_chat(Client* cl, Rd* r)
@@ -1143,8 +1311,8 @@ static void on_coarse_location(Client* cl, Rd* r)
     }
     rd_u16(r); // You
     rd_u16(r); // Prey
-
     int agent_count = rd_u8(r);
+    cl->region_avatars.clear();
     for (int i = 0; i < agent_count && !r->err; i++) {
         Uuid id = rd_uuid(r);
         if (uuid_is_zero(id)) continue;
@@ -1189,8 +1357,7 @@ static void handle_message(Client* cl, Circuit* c, uint32_t key, Rd* r)
         for (int i = 0; i < n; i++) { uint32_t id = rd_u32(r); if (r->err) break; ack_remove(c, id); }
         break; }
     case MSG_StartPingCheck: {
-        Buf b; put_u8(b, rd_u8(r));
-        send_msg(c, MSG_CompletePingCheck, b, false);
+        on_ping_check(cl, c, r);
         break; }
     case MSG_RegionHandshake: {
         rd_u32(r); rd_u8(r);
@@ -1597,6 +1764,51 @@ static void load_friends(Client* cl)
     VLOG(cl, "loaded %zu friends from slchat_friends.txt (total friends: %zu)", count, cl->friends.size());
 }
 
+static void save_landmarks(Client* cl)
+{
+    FILE* f = fopen("slchat_landmarks.txt", "w");
+    if (!f) return;
+    for (size_t i = 0; i < cl->landmarks.size(); i++) {
+        fprintf(f, "%s | %s\n", cl->landmarks[i].name.c_str(), cl->landmarks[i].location.c_str());
+    }
+    fclose(f);
+}
+
+static void load_landmarks(Client* cl)
+{
+    FILE* f = fopen("slchat_landmarks.txt", "r");
+    if (!f) {
+        VLOG(cl, "slchat_landmarks.txt not found");
+        return;
+    }
+    char buf[1024];
+    size_t count = 0;
+    while (fgets(buf, sizeof buf, f)) {
+        std::string line = trim(buf);
+        if (line.empty() || line[0] == '#') continue;
+        size_t pipe = line.find(" | ");
+        if (pipe == std::string::npos) continue;
+        std::string name = trim(line.substr(0, pipe));
+        std::string loc = trim(line.substr(pipe + 3));
+        if (!name.empty() && !loc.empty()) {
+            bool found = false;
+            for (size_t i = 0; i < cl->landmarks.size(); i++) {
+                if (lower(cl->landmarks[i].name) == lower(name)) {
+                    cl->landmarks[i].location = loc;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                cl->landmarks.push_back({name, loc});
+                count++;
+            }
+        }
+    }
+    fclose(f);
+    VLOG(cl, "loaded %zu landmarks from slchat_landmarks.txt (total: %zu)", count, cl->landmarks.size());
+}
+
 static float avatar_distance(const float p1[3], const float p2[3])
 {
     float dx = p1[0] - p2[0];
@@ -1624,7 +1836,7 @@ static void print_help()
     say_line("/shout /whisper   local chat, louder or quieter");
     say_line("/im <who> <text>  who = uuid, \"quoted name\" or a name seen in chat/IM");
     say_line("/r <text>         reply to the last IM sender");
-    say_line("/tp Region [x y z]   also Region/x/y/z");
+    say_line("/tp Region [x y z]   also Region/x/y/z or /tp <landmark>");
     say_line("/tpto <who>       teleport to avatar in region");
     say_line("/tprequest <who>  send teleport request to avatar");
     say_line("/tpcrowd          teleport to largest avatar density cluster");
@@ -1635,6 +1847,7 @@ static void print_help()
     say_line("/friendlist       list friends");
     say_line("/friend add <who> add friend");
     say_line("/friend remove <who> remove friend");
+    say_line("/lmark [list|add|remove|info|fetch] manage landmarks");
     say_line("/where            current region and position");
     say_line("/quit             log out");
 }
@@ -1667,9 +1880,123 @@ void client_command(Client* cl, const std::string& raw)
     }
     else if (cmd == "/tp") {
         float pos[3];
-        std::string name = parse_tp_args(arg, pos);
-        if (name.empty()) { say_line("* usage: /tp Region [x y z]"); return; }
+        std::string name;
+        std::string lookup_arg = trim(arg);
+        bool matched_landmark = false;
+        if (!lookup_arg.empty()) {
+            for (size_t i = 0; i < cl->landmarks.size(); i++) {
+                if (lower(cl->landmarks[i].name) == lower(lookup_arg)) {
+                    name = parse_tp_args(cl->landmarks[i].location, pos);
+                    matched_landmark = true;
+                    say_line("* teleporting to landmark '%s' (%s)...", cl->landmarks[i].name.c_str(), cl->landmarks[i].location.c_str());
+                    break;
+                }
+            }
+        }
+        if (!matched_landmark) {
+            name = parse_tp_args(arg, pos);
+        }
+        if (name.empty()) { say_line("* usage: /tp Region [x y z] or /tp <landmark_name>"); return; }
         start_teleport(cl, name, pos);
+    }
+    else if (cmd == "/lmark" || cmd == "/landmarks") {
+        std::string subcmd, subarg;
+        split_word(arg, &subcmd, &subarg);
+        subcmd = lower(subcmd);
+        if (subcmd.empty() || subcmd == "list") {
+            if (cl->landmarks.empty()) {
+                say_line("* no saved landmarks (use /lmark add <name> [Region/x/y/z])");
+            } else {
+                say_line("* saved landmarks (%zu):", cl->landmarks.size());
+                for (size_t i = 0; i < cl->landmarks.size(); i++) {
+                    say_line("  %s -> %s", cl->landmarks[i].name.c_str(), cl->landmarks[i].location.c_str());
+                }
+            }
+        }
+        else if (subcmd == "add") {
+            if (subarg.empty()) {
+                say_line("* usage: /lmark add <name> [Region/x/y/z]");
+                return;
+            }
+            std::string lm_name, lm_loc;
+            size_t first_space = subarg.find(' ');
+            if (first_space == std::string::npos) {
+                lm_name = subarg;
+                char loc_buf[256];
+                snprintf(loc_buf, sizeof loc_buf, "%s/%.0f/%.0f/%.0f", cl->cur.sim_name.c_str(), cl->pos[0], cl->pos[1], cl->pos[2]);
+                lm_loc = loc_buf;
+            } else {
+                lm_name = subarg.substr(0, first_space);
+                lm_loc = trim(subarg.substr(first_space + 1));
+            }
+            bool updated = false;
+            for (size_t i = 0; i < cl->landmarks.size(); i++) {
+                if (lower(cl->landmarks[i].name) == lower(lm_name)) {
+                    cl->landmarks[i].name = lm_name;
+                    cl->landmarks[i].location = lm_loc;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                cl->landmarks.push_back({lm_name, lm_loc});
+            }
+            save_landmarks(cl);
+            say_line("* landmark saved: %s -> %s", lm_name.c_str(), lm_loc.c_str());
+        }
+        else if (subcmd == "remove" || subcmd == "del") {
+            if (subarg.empty()) {
+                say_line("* usage: /lmark remove <name>");
+                return;
+            }
+            bool removed = false;
+            for (auto it = cl->landmarks.begin(); it != cl->landmarks.end(); ) {
+                if (lower(it->name) == lower(subarg)) {
+                    say_line("* removed landmark: %s", it->name.c_str());
+                    it = cl->landmarks.erase(it);
+                    removed = true;
+                    break;
+                } else {
+                    it++;
+                }
+            }
+            if (removed) save_landmarks(cl);
+            else say_line("* landmark not found: %s", subarg.c_str());
+        }
+        else if (subcmd == "info") {
+            if (subarg.empty()) {
+                say_line("* usage: /lmark info <name>");
+                return;
+            }
+            bool found = false;
+            for (size_t i = 0; i < cl->landmarks.size(); i++) {
+                if (lower(cl->landmarks[i].name) == lower(subarg)) {
+                    found = true;
+                    say_line("Landmark: %s", cl->landmarks[i].name.c_str());
+                    say_line("  Location: %s", cl->landmarks[i].location.c_str());
+                    if (!uuid_is_zero(cl->landmarks[i].asset_id)) {
+                        say_line("  Asset ID: %s", uuid_str(cl->landmarks[i].asset_id).c_str());
+                    }
+                    if (!uuid_is_zero(cl->landmarks[i].region_id)) {
+                        say_line("  Region ID: %s", uuid_str(cl->landmarks[i].region_id).c_str());
+                    }
+                    say_line("  Local Pos: %.1f, %.1f, %.1f", cl->landmarks[i].pos[0], cl->landmarks[i].pos[1], cl->landmarks[i].pos[2]);
+                    break;
+                }
+            }
+            if (!found) say_line("* landmark not found: %s", subarg.c_str());
+        }
+        else if (subcmd == "fetch") {
+            if (cl->inventory_url.empty()) {
+                say_line("* no inventory fetch capability available yet");
+            } else {
+                inventory_fetch(cl, cl->inventory_url);
+                say_line("* fetching landmarks from inventory capability...");
+            }
+        }
+        else {
+            say_line("* usage: /lmark [list|add|remove|fetch] ...");
+        }
     }
     else if (cmd == "/tpto") {
         Uuid target_id;
