@@ -258,6 +258,7 @@ struct Circuit {
     std::string          seed_cap;
     std::string          sim_name;
     uint64_t             handle;
+    bool                 verbose;
 };
 
 struct Known { Uuid id; std::string name; };
@@ -271,7 +272,7 @@ struct FriendCompare {
 
 enum TpState { TP_IDLE, TP_MAPLOOKUP, TP_REQUESTED, TP_ARRIVING };
 
-enum { HK_SEED = 1, HK_EQ = 2, HK_FRIENDS = 3 };
+enum { HK_SEED = 1, HK_EQ = 2, HK_FRIENDS = 3, HK_NAMES = 4 };
 
 struct HttpReq {
     CURL*        easy;
@@ -295,7 +296,7 @@ struct Client {
 
     /* http side */
     CURLM*      multi;
-    HttpReq     seed, eq, friends_req;
+    HttpReq     seed, eq, friends_req, names_req;
     std::string eq_url;
     bool        eq_have_ack;
     int64_t     eq_ack;

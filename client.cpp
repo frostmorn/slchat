@@ -130,6 +130,88 @@ static void xr_bool(std::string& o, const char* k, bool v)
 static void load_friends(Client* cl);
 static void save_friends(Client* cl);
 
+static std::string val_dump(const Val* v)
+{
+    if (!v) return "nil";
+    switch (v->t) {
+        case Val::UNDEF: return "undef";
+        case Val::BOOL: return v->b ? "true" : "false";
+        case Val::INT: { char t[64]; snprintf(t, sizeof t, "%lld", (long long)v->i); return t; }
+        case Val::REAL: { char t[64]; snprintf(t, sizeof t, "%f", v->r); return t; }
+        case Val::STR: return "\"" + v->s + "\"";
+        case Val::BIN: return "bin[" + std::to_string(v->s.size()) + "]";
+        case Val::ARR: {
+            std::string s = "[";
+            for (size_t i = 0; i < v->vals.size(); i++) {
+                if (i > 0) s += ", ";
+                s += val_dump(&v->vals[i]);
+            }
+            return s + "]";
+        }
+        case Val::MAP: {
+            std::string s = "{";
+            for (size_t i = 0; i < v->keys.size() && i < v->vals.size(); i++) {
+                if (i > 0) s += ", ";
+                s += v->keys[i] + ": " + val_dump(&v->vals[i]);
+            }
+            return s + "}";
+        }
+    }
+    return "?";
+}
+
+static bool parse_friend_entry(const Val* b, Uuid* id_out, std::string* name_out, bool* online_out)
+{
+    if (!b || b->t != Val::MAP) return false;
+
+    std::string id_str = val_str(val_get(b, "buddy_id"));
+    if (id_str.empty()) id_str = val_str(val_get(b, "buddy-id"));
+    if (id_str.empty()) id_str = val_str(val_get(b, "id"));
+    if (id_str.empty()) id_str = val_str(val_get(b, "AgentID"));
+    if (id_str.empty()) id_str = val_str(val_get(b, "agent_id"));
+    if (id_str.empty()) id_str = val_str(val_get(b, "agent-id"));
+    if (id_str.empty()) id_str = val_str(val_get(b, "friend_id"));
+    if (id_str.empty()) id_str = val_str(val_get(b, "friend-id"));
+
+    Uuid id;
+    if (!uuid_parse(id_str.c_str(), &id)) return false;
+    *id_out = id;
+
+    std::string name = val_str(val_get(b, "buddy_name"));
+    if (name.empty()) name = val_str(val_get(b, "buddy-name"));
+    if (name.empty()) name = val_str(val_get(b, "name"));
+    if (name.empty()) name = val_str(val_get(b, "display_name"));
+    if (name.empty()) name = val_str(val_get(b, "display-name"));
+    if (name.empty()) name = val_str(val_get(b, "FullName"));
+    if (name.empty()) name = val_str(val_get(b, "full_name"));
+    if (name.empty()) name = val_str(val_get(b, "full-name"));
+    if (name.empty()) {
+        std::string first = val_str(val_get(b, "first_name"));
+        if (first.empty()) first = val_str(val_get(b, "first-name"));
+        if (first.empty()) first = val_str(val_get(b, "FirstName"));
+        std::string last = val_str(val_get(b, "last_name"));
+        if (last.empty()) last = val_str(val_get(b, "last-name"));
+        if (last.empty()) last = val_str(val_get(b, "LastName"));
+        if (!first.empty()) name = first + (last.empty() ? "" : " " + last);
+    }
+    if (name.empty()) name = uuid_str(id);
+    *name_out = name;
+
+    bool online = false;
+    const Val* on_v = val_get(b, "online");
+    if (!on_v) on_v = val_get(b, "Online");
+    if (!on_v) on_v = val_get(b, "is_online");
+    if (!on_v) on_v = val_get(b, "is-online");
+    if (on_v) {
+        if (on_v->t == Val::BOOL) online = on_v->b;
+        else if (on_v->t == Val::INT) online = (on_v->i != 0);
+        else if (on_v->t == Val::STR) online = (on_v->s == "true" || on_v->s == "1");
+    }
+    *online_out = online;
+
+    return true;
+}
+
 bool client_login(Client* cl, const std::string& uri, const std::string& user,
                   const std::string& password, const std::string& start,
                   bool agree_tos, const std::string& mfa_token,
@@ -167,8 +249,14 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
     xr_str (body, "mfa_hash", mfa_hash);
     body += "<member><name>options</name><value><array><data>"
             "<value><string>adult_compliant</string></value>"
+            "<value><string>buddy-list</string></value>"
             "</data></array></value></member>";
     body += "</struct></value></param></params></methodCall>";
+
+    if (cl->verbose) {
+        printf("[v] HTTP OUT [login] URL: %s\nBODY:\n%s\n", uri.c_str(), body.c_str());
+        fflush(stdout);
+    }
 
     CURL* e = curl_easy_init();
     if (!e) { *reason = "internal"; *message = "curl init failed"; return false; }
@@ -189,6 +277,11 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
     curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &status);
     curl_slist_free_all(h);
     curl_easy_cleanup(e);
+
+    if (cl->verbose) {
+        printf("[v] HTTP IN [login] status: %ld (curl: %d)\nRESP:\n%s\n", status, (int)rc, resp.c_str());
+        fflush(stdout);
+    }
 
     if (rc != CURLE_OK) { *reason = "http"; *message = curl_easy_strerror(rc); return false; }
 
@@ -237,30 +330,21 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
     const Val* bl = val_get(&v, "buddy-list");
     if (!bl) bl = val_get(&v, "buddy_list");
     if (bl && bl->t == Val::ARR) {
+        VLOG(cl, "login response buddy-list count: %zu", bl->vals.size());
         for (size_t i = 0; i < bl->vals.size(); i++) {
             const Val* b = &bl->vals[i];
+            VLOG(cl, "buddy entry raw [%zu]: %s", i, val_dump(b).c_str());
             Uuid id;
-            std::string id_str = val_str(val_get(b, "buddy_id"));
-            if (id_str.empty()) id_str = val_str(val_get(b, "id"));
-            std::string name = val_str(val_get(b, "buddy_name"));
-            if (name.empty()) {
-                std::string first = val_str(val_get(b, "first_name"));
-                std::string last = val_str(val_get(b, "last_name"));
-                if (!first.empty()) name = first + (last.empty() ? "" : " " + last);
-            }
+            std::string name;
             bool online = false;
-            const Val* on_v = val_get(b, "online");
-            if (on_v) {
-                if (on_v->t == Val::BOOL) online = on_v->b;
-                else if (on_v->t == Val::INT) online = (on_v->i != 0);
-                else if (on_v->t == Val::STR) online = (on_v->s == "true" || on_v->s == "1");
-            }
-            if (uuid_parse(id_str.c_str(), &id)) {
-                if (name.empty()) name = uuid_str(id);
+            if (parse_friend_entry(b, &id, &name, &online)) {
                 cl->friends.push_back({id, name, online});
                 known_add(cl, id, name);
+                VLOG(cl, "friend [login]: %s (%s) online=%d", name.c_str(), uuid_str(id).c_str(), online);
             }
         }
+    } else {
+        VLOG(cl, "login response has no buddy-list");
     }
 
     load_friends(cl);
@@ -272,8 +356,23 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
 /* circuits: sockets, reliable send/ack                                */
 /* ================================================================== */
 
+static std::string to_hex(const uint8_t* d, size_t n)
+{
+    static const char hex[] = "0123456789abcdef";
+    std::string s;
+    s.reserve(n * 3);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char b = d[i];
+        s.push_back(hex[b >> 4]);
+        s.push_back(hex[b & 0x0f]);
+        s.push_back(' ');
+    }
+    return s;
+}
+
 static bool circuit_init(Circuit* c, const struct sockaddr_in* peer)
 {
+    bool v = c->open ? c->verbose : false;
     *c = Circuit();
     c->fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (c->fd < 0) return false;
@@ -281,6 +380,7 @@ static bool circuit_init(Circuit* c, const struct sockaddr_in* peer)
     c->peer    = *peer;
     c->open    = true;
     c->last_rx = now_s();
+    c->verbose = v;
     return true;
 }
 
@@ -304,6 +404,10 @@ static void msg_number(Buf& p, uint32_t key)
 
 static void raw_send(Circuit* c, const uint8_t* d, size_t n)
 {
+    if (c->verbose) {
+        printf("[v] UDP OUT [size %zu]: %s\n", n, to_hex(d, n).c_str());
+        fflush(stdout);
+    }
     sendto(c->fd, d, n, 0, (const struct sockaddr*)&c->peer, sizeof c->peer);
 }
 
@@ -463,7 +567,7 @@ static void http_cancel(Client* cl, HttpReq* r)
 }
 
 static void http_start(Client* cl, HttpReq* r, int kind, const std::string& url,
-                       const std::string& body, long timeout_s)
+                       const std::string& body, long timeout_s, bool is_get = false)
 {
     http_cancel(cl, r);
     r->easy = curl_easy_init();
@@ -471,12 +575,27 @@ static void http_start(Client* cl, HttpReq* r, int kind, const std::string& url,
     r->body = body;
     r->resp.clear();
     r->kind = kind;
-    r->hdrs = curl_slist_append(NULL, "Content-Type: application/llsd+xml");
-    r->hdrs = curl_slist_append(r->hdrs, "Accept: application/llsd+xml");
+    if (cl->verbose) {
+        const char* kstr = "UNKNOWN";
+        if (kind == HK_SEED) kstr = "SEED";
+        else if (kind == HK_EQ) kstr = "EQ";
+        else if (kind == HK_FRIENDS) kstr = "FRIENDS";
+        else if (kind == HK_NAMES) kstr = "NAMES";
+        printf("[v] HTTP OUT [kind %s] %s URL: %s\nBODY:\n%s\n", kstr, is_get ? "GET" : "POST", url.c_str(), body.c_str());
+        fflush(stdout);
+    }
+    r->hdrs = curl_slist_append(NULL, "Accept: application/llsd+xml");
+    if (!is_get) {
+        r->hdrs = curl_slist_append(r->hdrs, "Content-Type: application/llsd+xml");
+    }
     curl_easy_setopt(r->easy, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(r->easy, CURLOPT_POST, 1L);
-    curl_easy_setopt(r->easy, CURLOPT_POSTFIELDS, r->body.c_str());
-    curl_easy_setopt(r->easy, CURLOPT_POSTFIELDSIZE, (long)r->body.size());
+    if (is_get) {
+        curl_easy_setopt(r->easy, CURLOPT_HTTPGET, 1L);
+    } else {
+        curl_easy_setopt(r->easy, CURLOPT_POST, 1L);
+        curl_easy_setopt(r->easy, CURLOPT_POSTFIELDS, r->body.c_str());
+        curl_easy_setopt(r->easy, CURLOPT_POSTFIELDSIZE, (long)r->body.size());
+    }
     curl_easy_setopt(r->easy, CURLOPT_HTTPHEADER, r->hdrs);
     curl_easy_setopt(r->easy, CURLOPT_WRITEFUNCTION, wr_cb);
     curl_easy_setopt(r->easy, CURLOPT_WRITEDATA, &r->resp);
@@ -492,13 +611,104 @@ static void seed_fetch(Client* cl, const std::string& url)
 {
     if (url.empty()) return;
     http_start(cl, &cl->seed, HK_SEED, url,
-               "<llsd><array><string>EventQueueGet</string><string>Friends</string><string>BuddyList</string><string>GetFriendList</string><string>MapAgentFriends</string></array></llsd>", 30);
+               "<llsd><array><string>EventQueueGet</string><string>Friends</string><string>BuddyList</string><string>GetFriendList</string><string>MapAgentFriends</string><string>AvatarNameLookup</string><string>GetDisplayNames</string></array></llsd>", 30);
 }
 
 static void friends_fetch(Client* cl, const std::string& url)
 {
     if (url.empty() || cl->friends_req.active) return;
     http_start(cl, &cl->friends_req, HK_FRIENDS, url, "<llsd><map/></llsd>", 30);
+}
+
+static void avatar_names_fetch(Client* cl, const std::string& url, bool use_ids)
+{
+    if (url.empty() || cl->names_req.active || cl->friends.empty()) return;
+    if (use_ids) {
+        std::string full_url = url;
+        if (full_url[full_url.size() - 1] != '/') {
+            full_url += '/';
+        }
+        for (size_t i = 0; i < cl->friends.size(); i++) {
+            if (i == 0) full_url += "?ids=";
+            else full_url += "&ids=";
+            full_url += uuid_str(cl->friends[i].id);
+        }
+        http_start(cl, &cl->names_req, HK_NAMES, full_url, "", 30, true);
+    } else {
+        std::string body = "<llsd><map><key>agents</key><array>";
+        for (size_t i = 0; i < cl->friends.size(); i++) {
+            body += "<uuid>" + uuid_str(cl->friends[i].id) + "</uuid>";
+        }
+        body += "</array></map></llsd>";
+        http_start(cl, &cl->names_req, HK_NAMES, url, body, 30, false);
+    }
+}
+
+static void parse_and_update_agent_info(Client* cl, const Val* info, size_t* updated)
+{
+    if (!info || info->t != Val::MAP) return;
+    std::string id_str = val_str(val_get(info, "id"));
+    if (id_str.empty()) id_str = val_str(val_get(info, "agent_id"));
+    if (id_str.empty()) id_str = val_str(val_get(info, "agent-id"));
+    Uuid id;
+    if (!uuid_parse(id_str.c_str(), &id)) return;
+
+    std::string first = val_str(val_get(info, "first_name"));
+    if (first.empty()) first = val_str(val_get(info, "first-name"));
+    if (first.empty()) first = val_str(val_get(info, "FirstName"));
+    std::string last = val_str(val_get(info, "last_name"));
+    if (last.empty()) last = val_str(val_get(info, "last-name"));
+    if (last.empty()) last = val_str(val_get(info, "LastName"));
+    std::string username = val_str(val_get(info, "username"));
+    if (username.empty()) username = val_str(val_get(info, "account_name"));
+    std::string display = val_str(val_get(info, "display_name"));
+
+    std::string name;
+    if (!first.empty()) name = first + (last.empty() ? "" : " " + last);
+    else if (!username.empty()) name = username;
+    else if (!display.empty()) name = display;
+
+    if (!name.empty()) {
+        for (size_t j = 0; j < cl->friends.size(); j++) {
+            if (uuid_eq(cl->friends[j].id, id)) {
+                cl->friends[j].name = name;
+                known_add(cl, id, name);
+                (*updated)++;
+                break;
+            }
+        }
+    }
+}
+
+static void on_names(Client* cl, long status, const std::string& resp)
+{
+    VLOG(cl, "avatar names response status %ld, len %zu, resp: %s", status, resp.size(), resp.c_str());
+    Val v;
+    if (status == 200 && llsd_parse(resp, &v)) {
+        const Val* agents = &v;
+        if (v.t == Val::MAP) {
+            agents = val_get(&v, "agents");
+            if (!agents) agents = val_get(&v, "display_names");
+            if (!agents) agents = &v;
+        }
+        size_t updated = 0;
+        if (agents && agents->t == Val::MAP) {
+            for (size_t i = 0; i < agents->keys.size() && i < agents->vals.size(); i++) {
+                const Val* info = &agents->vals[i];
+                if (info && info->t == Val::MAP) {
+                    parse_and_update_agent_info(cl, info, &updated);
+                }
+            }
+        } else if (agents && agents->t == Val::ARR) {
+            for (size_t i = 0; i < agents->vals.size(); i++) {
+                parse_and_update_agent_info(cl, &agents->vals[i], &updated);
+            }
+        }
+        if (updated > 0) {
+            save_friends(cl);
+            VLOG(cl, "resolved names for %zu friends", updated);
+        }
+    }
 }
 
 static void on_friends(Client* cl, long status, const std::string& resp)
@@ -516,30 +726,10 @@ static void on_friends(Client* cl, long status, const std::string& resp)
         if (list && list->t == Val::ARR) {
             size_t added = 0;
             for (size_t i = 0; i < list->vals.size(); i++) {
-                const Val* b = &list->vals[i];
                 Uuid id;
-                std::string id_str = val_str(val_get(b, "buddy_id"));
-                if (id_str.empty()) id_str = val_str(val_get(b, "id"));
-                if (id_str.empty()) id_str = val_str(val_get(b, "AgentID"));
-                if (id_str.empty()) id_str = val_str(val_get(b, "friend_id"));
-                std::string name = val_str(val_get(b, "buddy_name"));
-                if (name.empty()) name = val_str(val_get(b, "name"));
-                if (name.empty()) name = val_str(val_get(b, "FullName"));
-                if (name.empty()) {
-                    std::string first = val_str(val_get(b, "first_name"));
-                    std::string last = val_str(val_get(b, "last_name"));
-                    if (!first.empty()) name = first + (last.empty() ? "" : " " + last);
-                }
+                std::string name;
                 bool online = false;
-                const Val* on_v = val_get(b, "online");
-                if (!on_v) on_v = val_get(b, "Online");
-                if (on_v) {
-                    if (on_v->t == Val::BOOL) online = on_v->b;
-                    else if (on_v->t == Val::INT) online = (on_v->i != 0);
-                    else if (on_v->t == Val::STR) online = (on_v->s == "true" || on_v->s == "1");
-                }
-                if (uuid_parse(id_str.c_str(), &id)) {
-                    if (name.empty()) name = uuid_str(id);
+                if (parse_friend_entry(&list->vals[i], &id, &name, &online)) {
                     bool found = false;
                     for (size_t j = 0; j < cl->friends.size(); j++) {
                         if (uuid_eq(cl->friends[j].id, id)) {
@@ -630,6 +820,7 @@ static void tp_finish_event(Client* cl, const Val* info)
     circuit_close(&cl->nxt);
     if (!circuit_init(&cl->nxt, &peer)) { say_line("* socket() failed"); tp_reset(cl); return; }
     cl->nxt.seed_cap = seed;
+    cl->nxt.verbose = cl->verbose;
 
     http_cancel(cl, &cl->seed);
     cl->eq_url.clear();                                 /* old sim's queue is dead */
@@ -696,6 +887,17 @@ static void on_seed(Client* cl, long status, const std::string& resp)
             friends_fetch(cl, friends_url);
             ok = true;
         }
+        std::string names_url = val_str(val_get(&v, "GetDisplayNames"));
+        bool use_ids = true;
+        if (names_url.empty()) {
+            names_url = val_str(val_get(&v, "AvatarNameLookup"));
+            use_ids = false;
+        }
+        if (!names_url.empty()) {
+            VLOG(cl, "avatar name lookup cap found: %s (use_ids=%d)", names_url.c_str(), (int)use_ids);
+            avatar_names_fetch(cl, names_url, use_ids);
+            ok = true;
+        }
         if (ok) return;
     }
     say_line("* no event queue capability (HTTP %ld): teleport will not work", status);
@@ -753,16 +955,28 @@ static void http_pump(Client* cl)
         if (cl->seed.active && cl->seed.easy == easy) r = &cl->seed;
         else if (cl->eq.active && cl->eq.easy == easy) r = &cl->eq;
         else if (cl->friends_req.active && cl->friends_req.easy == easy) r = &cl->friends_req;
+        else if (cl->names_req.active && cl->names_req.easy == easy) r = &cl->names_req;
         if (!r) continue;
         long status = 0;
         curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
         std::string resp;
         resp.swap(r->resp);
         int kind = r->kind;
+        if (cl->verbose) {
+            const char* kstr = "UNKNOWN";
+            if (kind == HK_SEED) kstr = "SEED";
+            else if (kind == HK_EQ) kstr = "EQ";
+            else if (kind == HK_FRIENDS) kstr = "FRIENDS";
+            else if (kind == HK_NAMES) kstr = "NAMES";
+            printf("[v] HTTP IN [kind %s] status: %ld (curl: %d) len: %zu\nRESP:\n%s\n",
+                   kstr, status, (int)rc, resp.size(), resp.c_str());
+            fflush(stdout);
+        }
         http_cancel(cl, r);                             /* removes + frees the handle */
         if (kind == HK_SEED) on_seed(cl, rc == CURLE_OK ? status : 0, resp);
         else if (kind == HK_EQ) on_eq(cl, rc, status, resp);
         else if (kind == HK_FRIENDS) on_friends(cl, rc == CURLE_OK ? status : 0, resp);
+        else if (kind == HK_NAMES) on_names(cl, rc == CURLE_OK ? status : 0, resp);
     }
 }
 
@@ -1018,6 +1232,10 @@ void client_recv(Client* cl, Circuit* c)
         ssize_t n = recvfrom(c->fd, buf, sizeof buf, 0, (struct sockaddr*)&from, &fl);
         if (n < 0) break;
         if (from.sin_addr.s_addr != c->peer.sin_addr.s_addr || from.sin_port != c->peer.sin_port) continue;
+        if (c->verbose) {
+            printf("[v] UDP IN [size %zu]: %s\n", (size_t)n, to_hex(buf, (size_t)n).c_str());
+            fflush(stdout);
+        }
         c->last_rx = now_s();
         process_packet(cl, c, buf, (size_t)n);
         if (!c->open) break;                            /* handler may have swapped circuits */
@@ -1036,6 +1254,7 @@ void client_connect(Client* cl)
     if (!circuit_init(&cl->cur, &peer)) { say_line("* socket() failed"); cl->done = true; return; }
     cl->cur.seed_cap = seed;
     cl->cur.handle = handle;
+    cl->cur.verbose = cl->verbose;
     cl->nxt.fd = -1;
     cl->pos[0] = 128; cl->pos[1] = 128; cl->pos[2] = 30;
     cl->multi = curl_multi_init();
@@ -1124,28 +1343,58 @@ static void split_word(const std::string& s, std::string* word, std::string* res
 /* target of /im: uuid, "quoted name", or a word matched against names we have seen */
 static bool resolve_target(Client* cl, std::string* args, Uuid* out)
 {
-    std::string a = trim(*args), who, rest;
+    std::string a = trim(*args);
     if (a.empty()) return false;
     if (a[0] == '"') {
         size_t q = a.find('"', 1);
         if (q == std::string::npos) return false;
-        who = a.substr(1, q - 1);
-        rest = trim(a.substr(q + 1));
-    } else split_word(a, &who, &rest);
-    *args = rest;
+        std::string who = a.substr(1, q - 1);
+        std::string rest = trim(a.substr(q + 1));
+        *args = rest;
+        if (uuid_parse(who.c_str(), out)) return true;
+        std::string w = lower(who);
+        int hits = 0;
+        Uuid match_id = uuid_zero();
+        for (size_t i = 0; i < cl->known.size(); i++) {
+            if (lower(cl->known[i].name) == w) { match_id = cl->known[i].id; hits++; }
+        }
+        if (hits == 1) { *out = match_id; return true; }
+    }
 
+    // Try matching 2-word name first (e.g. "First Last" message)
+    std::string w1, r1;
+    split_word(a, &w1, &r1);
+    std::string w2, r2;
+    split_word(r1, &w2, &r2);
+    if (!w2.empty()) {
+        std::string candidate = w1 + " " + w2;
+        std::string candidate_lower = lower(candidate);
+        for (size_t i = 0; i < cl->known.size(); i++) {
+            if (lower(cl->known[i].name) == candidate_lower) {
+                *out = cl->known[i].id;
+                *args = r2;
+                return true;
+            }
+        }
+    }
+
+    std::string who, rest;
+    split_word(a, &who, &rest);
+    *args = rest;
     if (uuid_parse(who.c_str(), out)) return true;
 
     std::string w = lower(who);
     int hits = 0;
+    Uuid match_id = uuid_zero();
     for (int pass = 0; pass < 3 && hits == 0; pass++)   /* exact, prefix, substring */
         for (size_t i = 0; i < cl->known.size(); i++) {
             std::string n = lower(cl->known[i].name);
             bool ok = pass == 0 ? n == w : pass == 1 ? n.compare(0, w.size(), w) == 0 : n.find(w) != std::string::npos;
-            if (ok) { *out = cl->known[i].id; hits++; }
+            if (ok) { match_id = cl->known[i].id; hits++; }
         }
     if (hits == 0) { say_line("* don't know anyone matching '%s' (use their UUID)", clean(who).c_str()); return false; }
     if (hits > 1)  { say_line("* '%s' is ambiguous, be more specific or use /who", clean(who).c_str()); return false; }
+    *out = match_id;
     return true;
 }
 
@@ -1205,8 +1454,12 @@ static void save_friends(Client* cl)
 static void load_friends(Client* cl)
 {
     FILE* f = fopen("slchat_friends.txt", "r");
-    if (!f) return;
+    if (!f) {
+        VLOG(cl, "slchat_friends.txt not found");
+        return;
+    }
     char buf[1024];
+    size_t count = 0;
     while (fgets(buf, sizeof buf, f)) {
         std::string line = trim(buf);
         if (line.empty() || line[0] == '#') continue;
@@ -1233,10 +1486,13 @@ static void load_friends(Client* cl)
             if (!found) {
                 cl->friends.push_back({id, name, online});
                 known_add(cl, id, name);
+                count++;
             }
+            VLOG(cl, "friend [file]: %s (%s) online=%d", name.c_str(), uuid_str(id).c_str(), online);
         }
     }
     fclose(f);
+    VLOG(cl, "loaded %zu friends from slchat_friends.txt (total friends: %zu)", count, cl->friends.size());
 }
 
 static void print_help()
@@ -1375,8 +1631,9 @@ void client_command(Client* cl, const std::string& raw)
                 std::sort(cl->friends.begin(), cl->friends.end(), FriendCompare());
                 say_line("* friends (%zu):", cl->friends.size());
                 for (size_t i = 0; i < cl->friends.size(); i++)
-                    say_line("  [%s] %s  %s", cl->friends[i].online ? "online" : "offline",
-                             uuid_str(cl->friends[i].id).c_str(), clean(cl->friends[i].name).c_str());
+                    say_line("  [%s] %s <%s>", cl->friends[i].online ? "online" : "offline",
+                             clean(cl->friends[i].name).c_str(),
+                             uuid_str(cl->friends[i].id).c_str());
             }
         }
     }
