@@ -52,6 +52,35 @@ static void usage()
 
 static WINDOW* g_chat_win = NULL;
 static std::string g_input_buf;
+static size_t g_input_cursor = 0;
+static std::vector<std::string> g_input_history;
+static int g_history_index = -1;
+static std::string g_saved_input;
+static std::vector<std::string> g_chat_history_lines;
+static int g_scroll_offset = 0;
+
+static void redraw_chat()
+{
+    if (!g_chat_win) return;
+    int h, w;
+    getmaxyx(stdscr, h, w);
+    int win_h = h - 1;
+    werase(g_chat_win);
+
+    size_t total = g_chat_history_lines.size();
+    int max_offset = (total > (size_t)win_h) ? (int)(total - win_h) : 0;
+    if (g_scroll_offset < 0) g_scroll_offset = 0;
+    if (g_scroll_offset > max_offset) g_scroll_offset = max_offset;
+
+    int start_idx = (total > (size_t)win_h + g_scroll_offset) ? (int)(total - win_h - g_scroll_offset) : 0;
+    int end_idx = start_idx + win_h;
+    if (end_idx > (int)total) end_idx = (int)total;
+
+    for (int i = start_idx; i < end_idx; i++) {
+        wprintw(g_chat_win, "%s\n", g_chat_history_lines[i].c_str());
+    }
+    wrefresh(g_chat_win);
+}
 
 static void redraw_input()
 {
@@ -60,14 +89,19 @@ static void redraw_input()
     move(h - 1, 0);
     clrtoeol();
     printw("> %s", g_input_buf.c_str());
+    if (g_input_cursor > g_input_buf.size()) g_input_cursor = g_input_buf.size();
+    move(h - 1, 2 + (int)g_input_cursor);
     refresh();
 }
 
 static void ncurses_output(const std::string& line)
 {
+    g_chat_history_lines.push_back(line);
+    if (g_scroll_offset > 0) {
+        g_scroll_offset++;
+    }
     if (g_chat_win) {
-        wprintw(g_chat_win, "%s\n", line.c_str());
-        wrefresh(g_chat_win);
+        redraw_chat();
         redraw_input();
     } else {
         printf("%s\n", line.c_str());
@@ -147,12 +181,10 @@ int main(int argc, char** argv)
     getmaxyx(stdscr, h, w);
     g_chat_win = newwin(h - 1, w, 0, 0);
     scrollok(g_chat_win, TRUE);
+    keypad(g_chat_win, TRUE);
 
-    wprintw(g_chat_win, "logged in as %s %s (%s)\n", cl->first.c_str(), cl->last.c_str(),
-           uuid_str(cl->agent_id).c_str());
-    wprintw(g_chat_win, "type /help for commands, /quit to log out\n");
-    wrefresh(g_chat_win);
-    redraw_input();
+    ncurses_output("logged in as " + cl->first + " " + cl->last + " (" + uuid_str(cl->agent_id) + ")");
+    ncurses_output("type /help for commands, /quit to log out");
 
     client_connect(cl);
 
@@ -171,19 +203,83 @@ int main(int argc, char** argv)
             if (ch == '\n' || ch == '\r') {
                 if (!g_input_buf.empty()) {
                     std::string line = g_input_buf;
+                    g_input_history.push_back(line);
+                    g_history_index = -1;
                     g_input_buf.clear();
+                    g_input_cursor = 0;
+                    redraw_chat();
                     redraw_input();
                     client_command(cl, line);
                 }
             }
             else if (ch == KEY_BACKSPACE || ch == 127 || ch == '\b' || ch == 8) {
-                if (!g_input_buf.empty()) {
-                    g_input_buf.pop_back();
+                if (g_input_cursor > 0 && !g_input_buf.empty()) {
+                    g_input_buf.erase(g_input_cursor - 1, 1);
+                    g_input_cursor--;
                     redraw_input();
                 }
             }
+            else if (ch == KEY_LEFT) {
+                if (g_input_cursor > 0) {
+                    g_input_cursor--;
+                    redraw_input();
+                }
+            }
+            else if (ch == KEY_RIGHT) {
+                if (g_input_cursor < g_input_buf.size()) {
+                    g_input_cursor++;
+                    redraw_input();
+                }
+            }
+            else if (ch == KEY_UP) {
+                if (!g_input_history.empty()) {
+                    if (g_history_index == -1) {
+                        g_saved_input = g_input_buf;
+                        g_history_index = (int)g_input_history.size() - 1;
+                    } else if (g_history_index > 0) {
+                        g_history_index--;
+                    }
+                    g_input_buf = g_input_history[g_history_index];
+                    g_input_cursor = g_input_buf.size();
+                    redraw_input();
+                }
+            }
+            else if (ch == KEY_DOWN) {
+                if (g_history_index != -1) {
+                    g_history_index++;
+                    if (g_history_index >= (int)g_input_history.size()) {
+                        g_history_index = -1;
+                        g_input_buf = g_saved_input;
+                    } else {
+                        g_input_buf = g_input_history[g_history_index];
+                    }
+                    g_input_cursor = g_input_buf.size();
+                    redraw_input();
+                }
+            }
+            else if (ch == KEY_PPAGE) { // Page Up
+                int h, w;
+                getmaxyx(stdscr, h, w);
+                int win_h = h - 1;
+                g_scroll_offset += win_h;
+                size_t total = g_chat_history_lines.size();
+                int max_offset = (total > (size_t)win_h) ? (int)(total - win_h) : 0;
+                if (g_scroll_offset > max_offset) g_scroll_offset = max_offset;
+                redraw_chat();
+                redraw_input();
+            }
+            else if (ch == KEY_NPAGE) { // Page Down
+                int h, w;
+                getmaxyx(stdscr, h, w);
+                int win_h = h - 1;
+                g_scroll_offset -= win_h;
+                if (g_scroll_offset < 0) g_scroll_offset = 0;
+                redraw_chat();
+                redraw_input();
+            }
             else if (ch >= 32 && ch < 127) {
-                g_input_buf.push_back((char)ch);
+                g_input_buf.insert(g_input_cursor, 1, (char)ch);
+                g_input_cursor++;
                 redraw_input();
             }
             else if (ch == KEY_RESIZE) {
@@ -194,8 +290,9 @@ int main(int argc, char** argv)
                 if (g_chat_win) delwin(g_chat_win);
                 g_chat_win = newwin(h - 1, w, 0, 0);
                 scrollok(g_chat_win, TRUE);
+                keypad(g_chat_win, TRUE);
                 touchwin(g_chat_win);
-                wrefresh(g_chat_win);
+                redraw_chat();
                 redraw_input();
             }
         }

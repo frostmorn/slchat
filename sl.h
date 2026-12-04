@@ -261,10 +261,17 @@ struct Circuit {
 };
 
 struct Known { Uuid id; std::string name; };
+struct Friend { Uuid id; std::string name; bool online; };
+struct FriendCompare {
+    bool operator()(const Friend& a, const Friend& b) const {
+        if (a.online != b.online) return a.online > b.online;
+        return a.name < b.name;
+    }
+};
 
 enum TpState { TP_IDLE, TP_MAPLOOKUP, TP_REQUESTED, TP_ARRIVING };
 
-enum { HK_SEED = 1, HK_EQ = 2 };
+enum { HK_SEED = 1, HK_EQ = 2, HK_FRIENDS = 3 };
 
 struct HttpReq {
     CURL*        easy;
@@ -288,7 +295,7 @@ struct Client {
 
     /* http side */
     CURLM*      multi;
-    HttpReq     seed, eq;
+    HttpReq     seed, eq, friends_req;
     std::string eq_url;
     bool        eq_have_ack;
     int64_t     eq_ack;
@@ -309,7 +316,7 @@ struct Client {
     Uuid        last_im_from;   bool have_last_im;
     Uuid        last_lure;      bool have_lure;
     std::vector<Known> known;
-    std::vector<Known> friends;
+    std::vector<Friend> friends;
 
     int         verbose;
     bool        logging_out;

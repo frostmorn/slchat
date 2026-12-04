@@ -2,6 +2,7 @@
 #include "sl.h"
 #include <stdio.h>
 #include <string.h>
+#include <algorithm>
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -99,6 +100,17 @@ int main()
         "<methodResponse><fault><value><struct><member><name>faultString</name>"
         "<value><string>boom</string></value></member></struct></value></fault></methodResponse>";
     CHECK(!xmlrpc_parse_response(fl, &v, &fault) && fault == "boom");
+
+    /* Friend list sorting */
+    std::vector<Friend> test_friends;
+    Uuid id1 = uuid_zero();
+    test_friends.push_back({id1, "Bob", false});
+    test_friends.push_back({id1, "Alice", true});
+    test_friends.push_back({id1, "Charlie", false});
+    std::sort(test_friends.begin(), test_friends.end(), FriendCompare());
+    CHECK(test_friends[0].name == "Alice");
+    CHECK(test_friends[1].name == "Bob");
+    CHECK(test_friends[2].name == "Charlie");
 
     printf(fails ? "%d FAILED\n" : "all tests passed\n", fails);
     return fails ? 1 : 0;

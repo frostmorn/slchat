@@ -127,6 +127,9 @@ static void xr_bool(std::string& o, const char* k, bool v)
     o += "</boolean></value></member>";
 }
 
+static void load_friends(Client* cl);
+static void save_friends(Client* cl);
+
 bool client_login(Client* cl, const std::string& uri, const std::string& user,
                   const std::string& password, const std::string& start,
                   bool agree_tos, const std::string& mfa_token,
@@ -245,14 +248,22 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
                 std::string last = val_str(val_get(b, "last_name"));
                 if (!first.empty()) name = first + (last.empty() ? "" : " " + last);
             }
+            bool online = false;
+            const Val* on_v = val_get(b, "online");
+            if (on_v) {
+                if (on_v->t == Val::BOOL) online = on_v->b;
+                else if (on_v->t == Val::INT) online = (on_v->i != 0);
+                else if (on_v->t == Val::STR) online = (on_v->s == "true" || on_v->s == "1");
+            }
             if (uuid_parse(id_str.c_str(), &id)) {
                 if (name.empty()) name = uuid_str(id);
-                cl->friends.push_back({id, name});
+                cl->friends.push_back({id, name, online});
                 known_add(cl, id, name);
             }
         }
     }
 
+    load_friends(cl);
     *message = val_str(val_get(&v, "message"));
     return true;
 }
@@ -481,7 +492,76 @@ static void seed_fetch(Client* cl, const std::string& url)
 {
     if (url.empty()) return;
     http_start(cl, &cl->seed, HK_SEED, url,
-               "<llsd><array><string>EventQueueGet</string></array></llsd>", 30);
+               "<llsd><array><string>EventQueueGet</string><string>Friends</string><string>BuddyList</string><string>GetFriendList</string><string>MapAgentFriends</string></array></llsd>", 30);
+}
+
+static void friends_fetch(Client* cl, const std::string& url)
+{
+    if (url.empty() || cl->friends_req.active) return;
+    http_start(cl, &cl->friends_req, HK_FRIENDS, url, "<llsd><map/></llsd>", 30);
+}
+
+static void on_friends(Client* cl, long status, const std::string& resp)
+{
+    VLOG(cl, "friends response status %ld, len %zu, resp: %s", status, resp.size(), resp.c_str());
+    Val v;
+    if (status == 200 && llsd_parse(resp, &v)) {
+        const Val* list = &v;
+        if (v.t == Val::MAP) {
+            list = val_get(&v, "friends");
+            if (!list) list = val_get(&v, "BuddyList");
+            if (!list) list = val_get(&v, "result");
+            if (!list) list = val_get(&v, "Array");
+        }
+        if (list && list->t == Val::ARR) {
+            size_t added = 0;
+            for (size_t i = 0; i < list->vals.size(); i++) {
+                const Val* b = &list->vals[i];
+                Uuid id;
+                std::string id_str = val_str(val_get(b, "buddy_id"));
+                if (id_str.empty()) id_str = val_str(val_get(b, "id"));
+                if (id_str.empty()) id_str = val_str(val_get(b, "AgentID"));
+                if (id_str.empty()) id_str = val_str(val_get(b, "friend_id"));
+                std::string name = val_str(val_get(b, "buddy_name"));
+                if (name.empty()) name = val_str(val_get(b, "name"));
+                if (name.empty()) name = val_str(val_get(b, "FullName"));
+                if (name.empty()) {
+                    std::string first = val_str(val_get(b, "first_name"));
+                    std::string last = val_str(val_get(b, "last_name"));
+                    if (!first.empty()) name = first + (last.empty() ? "" : " " + last);
+                }
+                bool online = false;
+                const Val* on_v = val_get(b, "online");
+                if (!on_v) on_v = val_get(b, "Online");
+                if (on_v) {
+                    if (on_v->t == Val::BOOL) online = on_v->b;
+                    else if (on_v->t == Val::INT) online = (on_v->i != 0);
+                    else if (on_v->t == Val::STR) online = (on_v->s == "true" || on_v->s == "1");
+                }
+                if (uuid_parse(id_str.c_str(), &id)) {
+                    if (name.empty()) name = uuid_str(id);
+                    bool found = false;
+                    for (size_t j = 0; j < cl->friends.size(); j++) {
+                        if (uuid_eq(cl->friends[j].id, id)) {
+                            cl->friends[j].online = online;
+                            if (!name.empty() && name != uuid_str(id)) cl->friends[j].name = name;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        cl->friends.push_back({id, name, online});
+                        known_add(cl, id, name);
+                        added++;
+                    }
+                }
+            }
+            if (added > 0) {
+                save_friends(cl);
+                say_line("* loaded %zu new friends from capability", added);
+            }
+        }
+    }
 }
 
 static void eq_poll(Client* cl)
@@ -593,7 +673,9 @@ static void handle_event(Client* cl, const std::string& name, const Val* body)
 
 static void on_seed(Client* cl, long status, const std::string& resp)
 {
+    VLOG(cl, "seed response status %ld, resp: %s", status, resp.c_str());
     Val v;
+    bool ok = false;
     if (status == 200 && llsd_parse(resp, &v)) {
         std::string url = val_str(val_get(&v, "EventQueueGet"));
         if (!url.empty()) {
@@ -602,8 +684,19 @@ static void on_seed(Client* cl, long status, const std::string& resp)
             cl->eq_fails = 0;
             VLOG(cl, "event queue: %s", url.c_str());
             eq_poll(cl);
-            return;
+            ok = true;
         }
+        std::string friends_url = val_str(val_get(&v, "Friends"));
+        if (friends_url.empty()) friends_url = val_str(val_get(&v, "BuddyList"));
+        if (friends_url.empty()) friends_url = val_str(val_get(&v, "GetFriendList"));
+        if (friends_url.empty()) friends_url = val_str(val_get(&v, "MapAgentFriends"));
+        if (friends_url.empty()) friends_url = val_str(val_get(&v, "AvatarPickerSearch"));
+        if (!friends_url.empty()) {
+            VLOG(cl, "friends cap found: %s", friends_url.c_str());
+            friends_fetch(cl, friends_url);
+            ok = true;
+        }
+        if (ok) return;
     }
     say_line("* no event queue capability (HTTP %ld): teleport will not work", status);
 }
@@ -659,6 +752,7 @@ static void http_pump(Client* cl)
         HttpReq* r = NULL;
         if (cl->seed.active && cl->seed.easy == easy) r = &cl->seed;
         else if (cl->eq.active && cl->eq.easy == easy) r = &cl->eq;
+        else if (cl->friends_req.active && cl->friends_req.easy == easy) r = &cl->friends_req;
         if (!r) continue;
         long status = 0;
         curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
@@ -667,7 +761,8 @@ static void http_pump(Client* cl)
         int kind = r->kind;
         http_cancel(cl, r);                             /* removes + frees the handle */
         if (kind == HK_SEED) on_seed(cl, rc == CURLE_OK ? status : 0, resp);
-        else                 on_eq(cl, rc, status, resp);
+        else if (kind == HK_EQ) on_eq(cl, rc, status, resp);
+        else if (kind == HK_FRIENDS) on_friends(cl, rc == CURLE_OK ? status : 0, resp);
     }
 }
 
@@ -834,6 +929,28 @@ static void handle_message(Client* cl, Circuit* c, uint32_t key, Rd* r)
     case MSG_LogoutReply:
         cl->done = true;
         break;
+    case MSG_OnlineNotification: {
+        Uuid id = rd_uuid(r);
+        if (!r->err) {
+            for (size_t i = 0; i < cl->friends.size(); i++) {
+                if (uuid_eq(cl->friends[i].id, id)) {
+                    cl->friends[i].online = true;
+                    break;
+                }
+            }
+        }
+        break; }
+    case MSG_OfflineNotification: {
+        Uuid id = rd_uuid(r);
+        if (!r->err) {
+            for (size_t i = 0; i < cl->friends.size(); i++) {
+                if (uuid_eq(cl->friends[i].id, id)) {
+                    cl->friends[i].online = false;
+                    break;
+                }
+            }
+        }
+        break; }
     default:
         VLOG(cl, "unhandled message %08x %s", key, message_name(key));
     }
@@ -1075,6 +1192,53 @@ static std::string parse_tp_args(std::string a, float pos[3])
     return name;
 }
 
+static void save_friends(Client* cl)
+{
+    FILE* f = fopen("slchat_friends.txt", "w");
+    if (!f) return;
+    for (size_t i = 0; i < cl->friends.size(); i++) {
+        fprintf(f, "%s %d %s\n", uuid_str(cl->friends[i].id).c_str(), cl->friends[i].online ? 1 : 0, cl->friends[i].name.c_str());
+    }
+    fclose(f);
+}
+
+static void load_friends(Client* cl)
+{
+    FILE* f = fopen("slchat_friends.txt", "r");
+    if (!f) return;
+    char buf[1024];
+    while (fgets(buf, sizeof buf, f)) {
+        std::string line = trim(buf);
+        if (line.empty() || line[0] == '#') continue;
+        size_t sp1 = line.find(' ');
+        if (sp1 == std::string::npos) continue;
+        std::string id_str = line.substr(0, sp1);
+        size_t sp2 = line.find(' ', sp1 + 1);
+        if (sp2 == std::string::npos) continue;
+        std::string on_str = line.substr(sp1 + 1, sp2 - (sp1 + 1));
+        std::string name = trim(line.substr(sp2 + 1));
+        Uuid id;
+        if (uuid_parse(id_str.c_str(), &id)) {
+            bool online = (atoi(on_str.c_str()) != 0);
+            if (name.empty()) name = uuid_str(id);
+            bool found = false;
+            for (size_t i = 0; i < cl->friends.size(); i++) {
+                if (uuid_eq(cl->friends[i].id, id)) {
+                    cl->friends[i].online = online;
+                    cl->friends[i].name = name;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                cl->friends.push_back({id, name, online});
+                known_add(cl, id, name);
+            }
+        }
+    }
+    fclose(f);
+}
+
 static void print_help()
 {
     say_line("plain text        say in local chat");
@@ -1086,6 +1250,8 @@ static void print_help()
     say_line("/home             teleport home");
     say_line("/who              people seen so far");
     say_line("/friendlist       list friends");
+    say_line("/friend add <who> add friend");
+    say_line("/friend remove <who> remove friend");
     say_line("/where            current region and position");
     say_line("/quit             log out");
 }
@@ -1151,11 +1317,67 @@ void client_command(Client* cl, const std::string& raw)
             say_line("  %s  %s", uuid_str(cl->known[i].id).c_str(), clean(cl->known[i].name).c_str());
     }
     else if (cmd == "/friendlist" || cmd == "/friends" || cmd == "/friend") {
-        if (cl->friends.empty()) say_line("* no friends in friend list");
+        std::string subcmd, subarg;
+        split_word(arg, &subcmd, &subarg);
+        subcmd = lower(subcmd);
+        if (subcmd == "add") {
+            if (subarg.empty()) { say_line("* usage: /friend add <name or uuid>"); return; }
+            Uuid id = uuid_zero();
+            std::string name = subarg;
+            if (!uuid_parse(subarg.c_str(), &id)) {
+                if (!resolve_target(cl, &subarg, &id)) {
+                    // keep zero uuid if not known, but store name
+                } else {
+                    for (size_t i = 0; i < cl->known.size(); i++) {
+                        if (uuid_eq(cl->known[i].id, id)) {
+                            name = cl->known[i].name;
+                            break;
+                        }
+                    }
+                }
+            }
+            bool found = false;
+            for (size_t i = 0; i < cl->friends.size(); i++) {
+                if ((!uuid_is_zero(id) && uuid_eq(cl->friends[i].id, id)) || lower(cl->friends[i].name) == lower(name)) {
+                    cl->friends[i].online = true;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                cl->friends.push_back({id, name, true});
+                known_add(cl, id, name);
+            }
+            save_friends(cl);
+            say_line("* added friend: %s", name.c_str());
+        }
+        else if (subcmd == "remove" || subcmd == "del") {
+            if (subarg.empty()) { say_line("* usage: /friend remove <name or uuid>"); return; }
+            Uuid id;
+            bool has_id = uuid_parse(subarg.c_str(), &id);
+            if (!has_id) resolve_target(cl, &subarg, &id);
+            bool removed = false;
+            for (auto it = cl->friends.begin(); it != cl->friends.end(); ) {
+                if ((has_id && uuid_eq(it->id, id)) || lower(it->name) == lower(subarg)) {
+                    say_line("* removed friend: %s", it->name.c_str());
+                    it = cl->friends.erase(it);
+                    removed = true;
+                } else {
+                    it++;
+                }
+            }
+            if (removed) save_friends(cl);
+            else say_line("* friend not found: %s", subarg.c_str());
+        }
         else {
-            say_line("* friends (%zu):", cl->friends.size());
-            for (size_t i = 0; i < cl->friends.size(); i++)
-                say_line("  %s  %s", uuid_str(cl->friends[i].id).c_str(), clean(cl->friends[i].name).c_str());
+            if (cl->friends.empty()) say_line("* no friends in friend list (use /friend add <name>)");
+            else {
+                std::sort(cl->friends.begin(), cl->friends.end(), FriendCompare());
+                say_line("* friends (%zu):", cl->friends.size());
+                for (size_t i = 0; i < cl->friends.size(); i++)
+                    say_line("  [%s] %s  %s", cl->friends[i].online ? "online" : "offline",
+                             uuid_str(cl->friends[i].id).c_str(), clean(cl->friends[i].name).c_str());
+            }
         }
     }
     else if (cmd == "/where") {
