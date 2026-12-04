@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <algorithm>
+#include <math.h>
 
 #define CHANNEL_NAME "slchat-c11"
 #define CLIENT_VERSION "0.1.0"
@@ -74,7 +75,7 @@ static std::string unquote(const std::string& s)
     return s;
 }
 
-static std::string lower(std::string s)
+std::string lower(std::string s)
 {
     for (size_t i = 0; i < s.size(); i++) s[i] = (char)tolower((unsigned char)s[i]);
     return s;
@@ -97,6 +98,36 @@ static void known_add(Client* cl, const Uuid& id, const std::string& name)
     if (cl->known.size() >= 500) cl->known.erase(cl->known.begin());
     Known k; k.id = id; k.name = name;
     cl->known.push_back(k);
+}
+
+static void check_and_fetch_names(Client* cl);
+
+static void region_avatar_update(Client* cl, const Uuid& id, const std::string& name, const float pos[3])
+{
+    if (uuid_is_zero(id)) return;
+    if (!name.empty()) {
+        known_add(cl, id, name);
+    }
+    bool found = false;
+    for (size_t i = 0; i < cl->region_avatars.size(); i++) {
+        if (uuid_eq(cl->region_avatars[i].id, id)) {
+            if (!name.empty()) cl->region_avatars[i].name = name;
+            if (pos) memcpy(cl->region_avatars[i].pos, pos, sizeof cl->region_avatars[i].pos);
+            cl->region_avatars[i].last_seen = now_s();
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        RegionAvatar ra;
+        ra.id = id;
+        ra.name = name.empty() ? uuid_str(id) : name;
+        if (pos) memcpy(ra.pos, pos, sizeof ra.pos);
+        else { ra.pos[0] = 128; ra.pos[1] = 128; ra.pos[2] = 30; }
+        ra.last_seen = now_s();
+        cl->region_avatars.push_back(ra);
+    }
+    check_and_fetch_names(cl);
 }
 
 /* ================================================================== */
@@ -620,27 +651,61 @@ static void friends_fetch(Client* cl, const std::string& url)
     http_start(cl, &cl->friends_req, HK_FRIENDS, url, "<llsd><map/></llsd>", 30);
 }
 
-static void avatar_names_fetch(Client* cl, const std::string& url, bool use_ids)
+static void avatar_names_fetch_ids(Client* cl, const std::string& url, bool use_ids, const std::vector<Uuid>& ids)
 {
-    if (url.empty() || cl->names_req.active || cl->friends.empty()) return;
+    if (url.empty() || cl->names_req.active || ids.empty()) return;
     if (use_ids) {
         std::string full_url = url;
         if (full_url[full_url.size() - 1] != '/') {
             full_url += '/';
         }
-        for (size_t i = 0; i < cl->friends.size(); i++) {
+        for (size_t i = 0; i < ids.size(); i++) {
             if (i == 0) full_url += "?ids=";
             else full_url += "&ids=";
-            full_url += uuid_str(cl->friends[i].id);
+            full_url += uuid_str(ids[i]);
         }
         http_start(cl, &cl->names_req, HK_NAMES, full_url, "", 30, true);
     } else {
         std::string body = "<llsd><map><key>agents</key><array>";
-        for (size_t i = 0; i < cl->friends.size(); i++) {
-            body += "<uuid>" + uuid_str(cl->friends[i].id) + "</uuid>";
+        for (size_t i = 0; i < ids.size(); i++) {
+            body += "<uuid>" + uuid_str(ids[i]) + "</uuid>";
         }
         body += "</array></map></llsd>";
         http_start(cl, &cl->names_req, HK_NAMES, url, body, 30, false);
+    }
+}
+
+static void avatar_names_fetch(Client* cl, const std::string& url, bool use_ids)
+{
+    std::vector<Uuid> ids;
+    for (size_t i = 0; i < cl->friends.size(); i++) {
+        ids.push_back(cl->friends[i].id);
+    }
+    for (size_t i = 0; i < cl->region_avatars.size(); i++) {
+        bool found = false;
+        for (size_t j = 0; j < ids.size(); j++) {
+            if (uuid_eq(ids[j], cl->region_avatars[i].id)) { found = true; break; }
+        }
+        if (!found) ids.push_back(cl->region_avatars[i].id);
+    }
+    avatar_names_fetch_ids(cl, url, use_ids, ids);
+}
+
+static void check_and_fetch_names(Client* cl)
+{
+    if (cl->names_url.empty() || cl->names_req.active) return;
+    std::vector<Uuid> unknown_ids;
+    for (size_t i = 0; i < cl->region_avatars.size(); i++) {
+        if (cl->region_avatars[i].name == uuid_str(cl->region_avatars[i].id)) {
+            bool already = false;
+            for (size_t k = 0; k < unknown_ids.size(); k++) {
+                if (uuid_eq(unknown_ids[k], cl->region_avatars[i].id)) { already = true; break; }
+            }
+            if (!already) unknown_ids.push_back(cl->region_avatars[i].id);
+        }
+    }
+    if (!unknown_ids.empty()) {
+        avatar_names_fetch_ids(cl, cl->names_url, cl->names_use_ids, unknown_ids);
     }
 }
 
@@ -672,11 +737,16 @@ static void parse_and_update_agent_info(Client* cl, const Val* info, size_t* upd
         for (size_t j = 0; j < cl->friends.size(); j++) {
             if (uuid_eq(cl->friends[j].id, id)) {
                 cl->friends[j].name = name;
-                known_add(cl, id, name);
                 (*updated)++;
-                break;
             }
         }
+        for (size_t j = 0; j < cl->region_avatars.size(); j++) {
+            if (uuid_eq(cl->region_avatars[j].id, id)) {
+                cl->region_avatars[j].name = name;
+                (*updated)++;
+            }
+        }
+        known_add(cl, id, name);
     }
 }
 
@@ -895,7 +965,10 @@ static void on_seed(Client* cl, long status, const std::string& resp)
         }
         if (!names_url.empty()) {
             VLOG(cl, "avatar name lookup cap found: %s (use_ids=%d)", names_url.c_str(), (int)use_ids);
+            cl->names_url = names_url;
+            cl->names_use_ids = use_ids;
             avatar_names_fetch(cl, names_url, use_ids);
+            check_and_fetch_names(cl);
             ok = true;
         }
         if (ok) return;
@@ -1001,7 +1074,7 @@ static void on_chat(Client* cl, Rd* r)
     float p[3]; rd_vec3(r, p);
     std::string msg = rd_str2(r);
     if (r->err || msg.empty() || ctype == CHAT_START || ctype == CHAT_STOP) return;
-    if (stype == 1) known_add(cl, src, from);
+    if (stype == 1) region_avatar_update(cl, src, from, p);
     if (msg.compare(0, 4, "/me ") == 0 && stype != 2)
         say_line("* %s %s", clean(from).c_str(), clean(msg.substr(4)).c_str());
     else
@@ -1026,16 +1099,16 @@ static void on_im(Client* cl, Rd* r)
     std::string msg  = rd_str2(r);
     if (r->err) return;
 
+    region_avatar_update(cl, from, name, p);
+
     switch (dialog) {
     case IM_NOTHING_SPECIAL:
-        known_add(cl, from, name);
         cl->last_im_from = from; cl->have_last_im = true;
         say_line("[IM] %s: %s", clean(name).c_str(), clean(msg).c_str());
         break;
     case IM_TYPING_START: case IM_TYPING_STOP:
         break;
     case IM_LURE_USER:
-        known_add(cl, from, name);
         cl->last_lure = id; cl->have_lure = true;
         say_line("[teleport offer] %s: %s   (type /accept to go)", clean(name).c_str(), clean(msg).c_str());
         break;
@@ -1054,6 +1127,34 @@ static void on_im(Client* cl, Rd* r)
         break;
     default:
         VLOG(cl, "IM dialog %d from %s: %s", dialog, clean(name).c_str(), clean(msg).c_str());
+    }
+}
+
+static void on_coarse_location(Client* cl, Rd* r)
+{
+    int loc_count = rd_u8(r);
+    struct Loc { uint8_t x, y, z; };
+    std::vector<Loc> locs;
+    for (int i = 0; i < loc_count && !r->err; i++) {
+        uint8_t x = rd_u8(r);
+        uint8_t y = rd_u8(r);
+        uint8_t z = rd_u8(r);
+        locs.push_back({x, y, z});
+    }
+    rd_u16(r); // You
+    rd_u16(r); // Prey
+
+    int agent_count = rd_u8(r);
+    for (int i = 0; i < agent_count && !r->err; i++) {
+        Uuid id = rd_uuid(r);
+        if (uuid_is_zero(id)) continue;
+        float pos[3] = {128.0f, 128.0f, 30.0f};
+        if (i < (int)locs.size()) {
+            pos[0] = (float)locs[i].x;
+            pos[1] = (float)locs[i].y;
+            pos[2] = (float)locs[i].z * 4.0f;
+        }
+        region_avatar_update(cl, id, "", pos);
     }
 }
 
@@ -1112,6 +1213,7 @@ static void handle_message(Client* cl, Circuit* c, uint32_t key, Rd* r)
         break; }
     case MSG_ChatFromSimulator:      on_chat(cl, r); break;
     case MSG_ImprovedInstantMessage: on_im(cl, r);   break;
+    case MSG_CoarseLocationUpdate:   on_coarse_location(cl, r); break;
     case MSG_MapBlockReply:          on_map_block(cl, r); break;
     case MSG_TeleportStart:
         say_line("* teleport started");
@@ -1495,6 +1597,27 @@ static void load_friends(Client* cl)
     VLOG(cl, "loaded %zu friends from slchat_friends.txt (total friends: %zu)", count, cl->friends.size());
 }
 
+static float avatar_distance(const float p1[3], const float p2[3])
+{
+    float dx = p1[0] - p2[0];
+    float dy = p1[1] - p2[1];
+    float dz = p1[2] - p2[2];
+    return sqrtf(dx*dx + dy*dy + dz*dz);
+}
+
+struct NearbyCompare {
+    float agent_pos[3];
+    bool operator()(const RegionAvatar& a, const RegionAvatar& b) const {
+        float da = (a.pos[0] - agent_pos[0])*(a.pos[0] - agent_pos[0]) +
+                   (a.pos[1] - agent_pos[1])*(a.pos[1] - agent_pos[1]) +
+                   (a.pos[2] - agent_pos[2])*(a.pos[2] - agent_pos[2]);
+        float db = (b.pos[0] - agent_pos[0])*(b.pos[0] - agent_pos[0]) +
+                   (b.pos[1] - agent_pos[1])*(b.pos[1] - agent_pos[1]) +
+                   (b.pos[2] - agent_pos[2])*(b.pos[2] - agent_pos[2]);
+        return da < db;
+    }
+};
+
 static void print_help()
 {
     say_line("plain text        say in local chat");
@@ -1502,9 +1625,13 @@ static void print_help()
     say_line("/im <who> <text>  who = uuid, \"quoted name\" or a name seen in chat/IM");
     say_line("/r <text>         reply to the last IM sender");
     say_line("/tp Region [x y z]   also Region/x/y/z");
+    say_line("/tpto <who>       teleport to avatar in region");
+    say_line("/tprequest <who>  send teleport request to avatar");
+    say_line("/tpcrowd          teleport to largest avatar density cluster");
     say_line("/accept           accept the last teleport offer");
     say_line("/home             teleport home");
     say_line("/who              people seen so far");
+    say_line("/nearby [dist]    list avatars in region (default 30m, 0=all)");
     say_line("/friendlist       list friends");
     say_line("/friend add <who> add friend");
     say_line("/friend remove <who> remove friend");
@@ -1544,6 +1671,61 @@ void client_command(Client* cl, const std::string& raw)
         if (name.empty()) { say_line("* usage: /tp Region [x y z]"); return; }
         start_teleport(cl, name, pos);
     }
+    else if (cmd == "/tpto") {
+        Uuid target_id;
+        if (!resolve_target(cl, &arg, &target_id)) return;
+        float target_pos[3] = {128, 128, 30};
+        for (size_t i = 0; i < cl->region_avatars.size(); i++) {
+            if (uuid_eq(cl->region_avatars[i].id, target_id)) {
+                memcpy(target_pos, cl->region_avatars[i].pos, sizeof target_pos);
+                break;
+            }
+        }
+        start_teleport(cl, cl->cur.sim_name, target_pos);
+        say_line("* teleporting to avatar at <%.0f, %.0f, %.0f>...", target_pos[0], target_pos[1], target_pos[2]);
+    }
+    else if (cmd == "/tprequest") {
+        Uuid target_id;
+        if (!resolve_target(cl, &arg, &target_id)) return;
+        send_im(cl, target_id, "Teleport request");
+        say_line("* sent teleport request to %s", uuid_str(target_id).c_str());
+    }
+    else if (cmd == "/tpcrowd") {
+        if (cl->region_avatars.empty()) {
+            say_line("* no avatars tracked in region yet");
+            return;
+        }
+        float best_cx = 128.0f, best_cy = 128.0f, best_cz = 30.0f;
+        int max_avatars = -1;
+        float radius = 8.0f; // 16 meters diameter -> 8 meters radius
+
+        // Scan region grid with 1m shift (0 to 256)
+        for (float cx = 0.0f; cx <= 256.0f; cx += 1.0f) {
+            for (float cy = 0.0f; cy <= 256.0f; cy += 1.0f) {
+                int count = 0;
+                float sum_z = 0.0f;
+                for (size_t i = 0; i < cl->region_avatars.size(); i++) {
+                    float dx = cl->region_avatars[i].pos[0] - cx;
+                    float dy = cl->region_avatars[i].pos[1] - cy;
+                    if (dx*dx + dy*dy <= radius*radius) {
+                        count++;
+                        sum_z += cl->region_avatars[i].pos[2];
+                    }
+                }
+                if (count > max_avatars) {
+                    max_avatars = count;
+                    best_cx = cx;
+                    best_cy = cy;
+                    best_cz = (count > 0) ? (sum_z / count) : 30.0f;
+                }
+            }
+        }
+
+        say_line("* densest crowd in region '%s' at <%.1f, %.1f, %.1f> (%d avatars in 16m circle)",
+                 clean(cl->cur.sim_name).c_str(), best_cx, best_cy, best_cz, max_avatars);
+        float crowd_pos[3] = {best_cx, best_cy, best_cz};
+        start_teleport(cl, cl->cur.sim_name, crowd_pos);
+    }
     else if (cmd == "/accept") {
         if (!cl->have_lure) { say_line("* no pending teleport offer"); return; }
         if (cl->tp != TP_IDLE) { say_line("* a teleport is already in progress"); return; }
@@ -1571,6 +1753,34 @@ void client_command(Client* cl, const std::string& raw)
         if (cl->known.empty()) say_line("* nobody seen yet");
         for (size_t i = 0; i < cl->known.size(); i++)
             say_line("  %s  %s", uuid_str(cl->known[i].id).c_str(), clean(cl->known[i].name).c_str());
+    }
+    else if (cmd == "/nearby") {
+        float max_dist = 30.0f;
+        if (!arg.empty()) {
+            max_dist = (float)atof(arg.c_str());
+        }
+        if (cl->region_avatars.empty()) {
+            say_line("* no avatars tracked in region yet");
+            return;
+        }
+        std::vector<RegionAvatar> list = cl->region_avatars;
+        NearbyCompare nc;
+        memcpy(nc.agent_pos, cl->pos, sizeof nc.agent_pos);
+        std::sort(list.begin(), list.end(), nc);
+
+        size_t shown = 0;
+        say_line("* nearby avatars (limit: %.0fm, 0=all):", max_dist);
+        for (size_t i = 0; i < list.size(); i++) {
+            float dist = avatar_distance(cl->pos, list[i].pos);
+            if (max_dist > 0.0f && dist > max_dist) continue;
+            say_line("  %.1fm  %s <%s> at <%.0f, %.0f, %.0f>",
+                     dist, clean(list[i].name).c_str(), uuid_str(list[i].id).c_str(),
+                     list[i].pos[0], list[i].pos[1], list[i].pos[2]);
+            shown++;
+        }
+        if (shown == 0) {
+            say_line("* no avatars found within %.0fm", max_dist);
+        }
     }
     else if (cmd == "/friendlist" || cmd == "/friends" || cmd == "/friend") {
         std::string subcmd, subarg;

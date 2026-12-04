@@ -109,6 +109,50 @@ static void ncurses_output(const std::string& line)
     }
 }
 
+static void do_tab_completion(Client* cl)
+{
+    size_t start = g_input_cursor;
+    while (start > 0 && g_input_buf[start - 1] != ' ') {
+        start--;
+    }
+    std::string prefix = g_input_buf.substr(start, g_input_cursor - start);
+    if (prefix.empty()) return;
+
+    std::vector<std::string> candidates;
+    if (prefix[0] == '/') {
+        static const char* cmds[] = {
+            "/say", "/shout", "/whisper", "/im", "/r", "/tp", "/tpto", "/tprequest", "/tpcrowd", "/accept",
+            "/home", "/who", "/nearby", "/friendlist", "/friends", "/friend", "/where",
+            "/quit", "/help"
+        };
+        for (size_t i = 0; i < sizeof(cmds)/sizeof(cmds[0]); i++) {
+            if (std::string(cmds[i]).compare(0, prefix.size(), prefix) == 0) {
+                candidates.push_back(cmds[i]);
+            }
+        }
+    }
+    for (size_t i = 0; i < cl->known.size(); i++) {
+        std::string name = cl->known[i].name;
+        if (name.compare(0, prefix.size(), prefix) == 0 ||
+            lower(name).compare(0, prefix.size(), lower(prefix)) == 0) {
+            candidates.push_back(name);
+        }
+    }
+    for (size_t i = 0; i < cl->friends.size(); i++) {
+        std::string name = cl->friends[i].name;
+        if (name.compare(0, prefix.size(), prefix) == 0 ||
+            lower(name).compare(0, prefix.size(), lower(prefix)) == 0) {
+            candidates.push_back(name);
+        }
+    }
+
+    if (candidates.empty()) return;
+    std::string match = candidates[0];
+    g_input_buf.replace(start, g_input_cursor - start, match);
+    g_input_cursor = start + match.size();
+    redraw_input();
+}
+
 int main(int argc, char** argv)
 {
     std::string user, uri = "https://login.agni.lindenlab.com/cgi-bin/login.cgi";
@@ -276,6 +320,9 @@ int main(int argc, char** argv)
                 if (g_scroll_offset < 0) g_scroll_offset = 0;
                 redraw_chat();
                 redraw_input();
+            }
+            else if (ch == '\t' || ch == 9) {
+                do_tab_completion(cl);
             }
             else if (ch >= 32 && ch < 127) {
                 g_input_buf.insert(g_input_cursor, 1, (char)ch);

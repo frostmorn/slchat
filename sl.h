@@ -25,6 +25,7 @@ Uuid        uuid_xor(const Uuid& a, const Uuid& b);
 
 std::string md5_hex(const void* data, size_t len);
 std::string b64_decode(const std::string& s);
+std::string lower(std::string s);
 
 /* ------------------------------------------------------------------ */
 /* wire buffers (LLUDP bodies are little endian)                       */
@@ -263,6 +264,12 @@ struct Circuit {
 
 struct Known { Uuid id; std::string name; };
 struct Friend { Uuid id; std::string name; bool online; };
+struct RegionAvatar {
+    Uuid id;
+    std::string name;
+    float pos[3];
+    double last_seen;
+};
 struct FriendCompare {
     bool operator()(const Friend& a, const Friend& b) const {
         if (a.online != b.online) return a.online > b.online;
@@ -298,6 +305,8 @@ struct Client {
     CURLM*      multi;
     HttpReq     seed, eq, friends_req, names_req;
     std::string eq_url;
+    std::string names_url;
+    bool        names_use_ids;
     bool        eq_have_ack;
     int64_t     eq_ack;
     int         eq_fails;
@@ -318,6 +327,7 @@ struct Client {
     Uuid        last_lure;      bool have_lure;
     std::vector<Known> known;
     std::vector<Friend> friends;
+    std::vector<RegionAvatar> region_avatars;
 
     int         verbose;
     bool        logging_out;
