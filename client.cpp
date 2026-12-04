@@ -762,6 +762,10 @@ static void parse_and_update_agent_info(Client* cl, const Val* info, size_t* upd
             if (uuid_eq(cl->region_avatars[j].id, id)) {
                 cl->region_avatars[j].name = name;
                 (*updated)++;
+                if (cl->region_avatars[j].is_new){
+                  cl->region_avatars[j].is_new = false;
+                  say_line("* %s appeared in the region", clean(cl->region_avatars[j].name).c_str());
+                } 
             }
         }
         known_add(cl, id, name);
@@ -1314,6 +1318,7 @@ static void on_coarse_location(Client* cl, Rd* r)
     int agent_count = rd_u8(r);
 
     std::vector<Uuid> current;
+    std::vector<Uuid> appear;
     std::vector<Loc> positions;
 
     for (int i = 0; i < agent_count && !r->err; i++) {
@@ -1351,13 +1356,14 @@ static void on_coarse_location(Client* cl, Rd* r)
     // Add new avatars and update existing positions.
     for (size_t i = 0; i < current.size(); i++) {
         Uuid id = current[i];
-        bool existed = false;
         std::string name = uuid_str(id);
 
         for (size_t j = 0; j < cl->region_avatars.size(); j++) {
             if (uuid_eq(cl->region_avatars[j].id, id)) {
-                existed = true;
                 break;
+            }
+            else {
+              cl->region_avatars[j].is_new = true;
             }
         }
 
@@ -1376,10 +1382,6 @@ static void on_coarse_location(Client* cl, Rd* r)
         };
 
         region_avatar_update(cl, id, "", pos);
-
-        if (!existed) {
-            say_line("* %s appeared in the region", clean(name).c_str());
-        }
     }
 
     // Resolve names for newly discovered avatars.

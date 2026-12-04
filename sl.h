@@ -276,6 +276,7 @@ struct RegionAvatar {
     std::string name;
     float pos[3];
     double last_seen;
+    bool is_new;        // Indicates if notification is sent about appearance
 };
 struct FriendCompare {
     bool operator()(const Friend& a, const Friend& b) const {
