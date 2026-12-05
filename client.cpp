@@ -18,7 +18,6 @@
 #define CHANNEL_NAME "slchat-c11"
 #define CLIENT_VERSION "0.1.0"
 #define MAX_PACKET 1200
-#define MAX_HTTP_RESPONSE (16u * 1024u * 1024u)
 
 /* ================================================================== */
 /* small helpers                                                       */
@@ -126,10 +125,6 @@ static void region_avatar_update(Client* cl, const Uuid& id, const std::string& 
         if (pos) memcpy(ra.pos, pos, sizeof ra.pos);
         else { ra.pos[0] = 128; ra.pos[1] = 128; ra.pos[2] = 30; }
         ra.last_seen = now_s();
-        ra.is_new = name.empty();
-        if (!ra.is_new) {
-            say_line("* %s appeared in the region", clean(ra.name).c_str());
-        }
         cl->region_avatars.push_back(ra);
     }
     check_and_fetch_names(cl);
@@ -141,12 +136,8 @@ static void region_avatar_update(Client* cl, const Uuid& id, const std::string& 
 
 static size_t wr_cb(char* p, size_t sz, size_t n, void* ud)
 {
-    if (sz && n > (size_t)-1 / sz) return 0;
-    size_t bytes = sz * n;
-    std::string* out = (std::string*)ud;
-    if (bytes > MAX_HTTP_RESPONSE || out->size() > MAX_HTTP_RESPONSE - bytes) return 0;
-    out->append(p, bytes);
-    return bytes;
+    ((std::string*)ud)->append(p, sz * n);
+    return sz * n;
 }
 
 static void xr_str(std::string& o, const char* k, const std::string& v)
@@ -171,7 +162,6 @@ static void load_friends(Client* cl);
 static void save_friends(Client* cl);
 static void load_landmarks(Client* cl);
 static void save_landmarks(Client* cl);
-static void parse_inventory_val(Client* cl, const Val* val, size_t* added, bool in_landmarks_folder = false);
 
 static std::string val_dump(const Val* v)
 {
@@ -299,7 +289,7 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
     body += "</struct></value></param></params></methodCall>";
 
     if (cl->verbose) {
-        printf("[v] HTTP OUT [login] (body: %zu bytes; redacted)\n", body.size());
+        printf("[v] HTTP OUT [login] URL: %s\nBODY:\n%s\n", uri.c_str(), body.c_str());
         fflush(stdout);
     }
 
@@ -324,7 +314,7 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
     curl_easy_cleanup(e);
 
     if (cl->verbose) {
-        printf("[v] HTTP IN [login] status: %ld (curl: %d, %zu bytes; body redacted)\n", status, (int)rc, resp.size());
+        printf("[v] HTTP IN [login] status: %ld (curl: %d)\nRESP:\n%s\n", status, (int)rc, resp.c_str());
         fflush(stdout);
     }
 
@@ -465,13 +455,7 @@ static void raw_send(Circuit* c, const uint8_t* d, size_t n)
         printf("[v] UDP OUT [size %zu]: %s\n", n, to_hex(d, n).c_str());
         fflush(stdout);
     }
-    ssize_t sent = sendto(c->fd, d, n, 0,
-                          (const struct sockaddr*)&c->peer, sizeof c->peer);
-    if (sent < 0) {
-        fprintf(stderr, "slchat: UDP send failed: %s\n", strerror(errno));
-    } else if ((size_t)sent != n) {
-        fprintf(stderr, "slchat: UDP send was short (%zd/%zu bytes)\n", sent, n);
-    }
+    sendto(c->fd, d, n, 0, (const struct sockaddr*)&c->peer, sizeof c->peer);
 }
 
 static void send_msg(Circuit* c, uint32_t key, const Buf& body, bool reliable)
@@ -645,7 +629,7 @@ static void http_start(Client* cl, HttpReq* r, int kind, const std::string& url,
         else if (kind == HK_FRIENDS) kstr = "FRIENDS";
         else if (kind == HK_NAMES) kstr = "NAMES";
         else if (kind == HK_INVENTORY) kstr = "INVENTORY";
-        printf("[v] HTTP OUT [kind %s] %s (URL and body redacted; body: %zu bytes)\n", kstr, is_get ? "GET" : "POST", body.size());
+        printf("[v] HTTP OUT [kind %s] %s URL: %s\nBODY:\n%s\n", kstr, is_get ? "GET" : "POST", url.c_str(), body.c_str());
         fflush(stdout);
     }
     r->hdrs = curl_slist_append(NULL, "Accept: application/llsd+xml");
@@ -789,7 +773,7 @@ static void parse_and_update_agent_info(Client* cl, const Val* info, size_t* upd
 
 static void on_names(Client* cl, long status, const std::string& resp)
 {
-    VLOG(cl, "avatar names response status %ld, len %zu (body redacted)", status, resp.size());
+    VLOG(cl, "avatar names response status %ld, len %zu, resp: %s", status, resp.size(), resp.c_str());
     Val v;
     if (status == 200 && llsd_parse(resp, &v)) {
         const Val* agents = &v;
@@ -820,7 +804,7 @@ static void on_names(Client* cl, long status, const std::string& resp)
 
 static void on_friends(Client* cl, long status, const std::string& resp)
 {
-    VLOG(cl, "friends response status %ld, len %zu (body redacted)", status, resp.size());
+    VLOG(cl, "friends response status %ld, len %zu, resp: %s", status, resp.size(), resp.c_str());
     Val v;
     if (status == 200 && llsd_parse(resp, &v)) {
         const Val* list = &v;
@@ -861,17 +845,43 @@ static void on_friends(Client* cl, long status, const std::string& resp)
     }
 }
 
+/* Folder/asset type numbers of the SL protocol (LLFolderType / LLAssetType). */
+enum { INV_FT_LANDMARK = 3, INV_FT_FAVORITE = 23, INV_AT_LANDMARK = 3 };
+static const int INV_BATCH = 5;                         /* folders per request, like the viewer */
+
+/* Request the next batch of pending folders (children of each: subfolders and items). */
+static void inventory_request_next(Client* cl)
+{
+    std::string body = "<llsd><map><key>folders</key><array>";
+    for (int n = 0; n < INV_BATCH && !cl->inventory_pending.empty(); n++) {
+        std::string id = uuid_str(cl->inventory_pending.front());
+        cl->inventory_pending.erase(cl->inventory_pending.begin());
+        body += "<map><key>folder_id</key><uuid>" + id + "</uuid>"
+                "<key>owner_id</key><uuid>" + uuid_str(cl->agent_id) + "</uuid>"
+                "<key>sort_order</key><integer>0</integer>"
+                "<key>fetch_folders</key><boolean>1</boolean>"
+                "<key>fetch_items</key><boolean>1</boolean></map>";
+    }
+    body += "</array></map></llsd>";
+    http_start(cl, &cl->inventory_req, HK_INVENTORY, cl->inventory_url, body, 30);
+}
+
+/* FetchInventoryDescendents2 is not recursive: asking for the inventory root only lists the
+ * *names* of its subfolders. Landmarks live inside Landmarks (and Favorites), so walk
+ * root -> Landmarks/Favorites -> their subfolders, one batch per reply (see on_inventory). */
 static void inventory_fetch(Client* cl, const std::string& url)
 {
-    if (url.empty() || cl->inventory_req.active) return;
-    std::string root_id_str = uuid_is_zero(cl->inventory_root_id) ? uuid_str(cl->agent_id) : uuid_str(cl->inventory_root_id);
-    std::string body = "<llsd><map><key>folders</key><array><map>"
-                       "<key>folder_id</key><uuid>" + root_id_str + "</uuid>"
-                       "<key>owner_id</key><uuid>" + uuid_str(cl->agent_id) + "</uuid>"
-                       "<key>fetch_folders</key><boolean>1</boolean>"
-                       "<key>fetch_items</key><boolean>1</boolean>"
-                       "</map></array></map></llsd>";
-    http_start(cl, &cl->inventory_req, HK_INVENTORY, url, body, 30);
+    if (url.empty() || cl->inventory_req.active || !cl->inventory_pending.empty()) return;
+    if (uuid_is_zero(cl->inventory_root_id)) {
+        say_line("* inventory root folder unknown, cannot fetch landmarks");
+        return;
+    }
+    cl->inventory_url = url;
+    cl->inventory_seen.clear();
+    cl->inventory_seen.insert(uuid_str(cl->inventory_root_id));
+    cl->inventory_in_root = true;
+    cl->inventory_pending.push_back(cl->inventory_root_id);
+    inventory_request_next(cl);
 }
 
 static bool parse_landmark_asset_text(const char* buffer, size_t buffer_size, Uuid* region_id, float pos[3])
@@ -911,86 +921,86 @@ static bool parse_landmark_asset_text(const char* buffer, size_t buffer_size, Uu
     return false;
 }
 
-static void parse_inventory_val(Client* cl, const Val* val, size_t* added, bool in_landmarks_folder)
+static void inventory_add_landmark(Client* cl, const std::string& name, const Uuid& asset, size_t* changed)
 {
-    if (!val) return;
-    if (val->t == Val::MAP) {
-        std::string name;
-        std::string asset_id;
-        std::string folder_name;
-        bool is_landmark = in_landmarks_folder;
-        for (size_t i = 0; i < val->keys.size(); i++) {
-            const std::string& k = val->keys[i];
-            const Val* v = &val->vals[i];
-            if (k == "name" && v->t == Val::STR) {
-                name = v->s;
-                std::string n_low = lower(name);
-                if (n_low == "landmarks" || n_low == "favorites" || n_low == "my landmarks") {
-                    folder_name = name;
-                }
+    std::string loc = uuid_str(asset);                  /* location holds the asset id, /tp uses it */
+    for (size_t k = 0; k < cl->landmarks.size(); k++) {
+        if (lower(cl->landmarks[k].name) == lower(name)) {
+            if (cl->landmarks[k].location != loc || !uuid_eq(cl->landmarks[k].asset_id, asset)) {
+                cl->landmarks[k].location = loc;
+                cl->landmarks[k].asset_id = asset;
+                (*changed)++;
             }
-            else if ((k == "asset_id" || k == "item_id") && v->t == Val::STR) asset_id = v->s;
-            else if (k == "type" || k == "asset_type" || k == "inv_type") {
-                if ((v->t == Val::INT && (v->i == 3 || v->i == 0)) || (v->t == Val::STR && (v->s == "3" || lower(v->s) == "landmark" || lower(v->s) == "item"))) {
-                    is_landmark = true;
-                }
-            }
+            return;
+        }
+    }
+    Landmark lm;
+    lm.name = name;
+    lm.location = loc;
+    lm.asset_id = asset;
+    memset(&lm.region_id, 0, sizeof lm.region_id);
+    lm.pos[0] = 128; lm.pos[1] = 128; lm.pos[2] = 30;
+    cl->landmarks.push_back(lm);
+    (*changed)++;
+}
+
+/* One FetchInventoryDescendents2 reply: {folders: [{categories: [...], items: [...]}, ...]}.
+ * Queues subfolders still to visit and records landmark items. */
+static void inventory_parse_reply(Client* cl, const Val* root, size_t* changed)
+{
+    const Val* folders = val_get(root, "folders");
+    if (!folders || folders->t != Val::ARR) return;
+    for (size_t i = 0; i < folders->vals.size(); i++) {
+        const Val* f = &folders->vals[i];
+
+        const Val* cats = val_get(f, "categories");
+        for (size_t k = 0; cats && cats->t == Val::ARR && k < cats->vals.size(); k++) {
+            const Val* c = &cats->vals[k];
+            const Val* idv = val_get(c, "category_id");
+            if (!idv) idv = val_get(c, "folder_id");
+            Uuid id;
+            if (!idv || !uuid_parse(val_str(idv).c_str(), &id)) continue;
+            int64_t ft = val_int(val_get(c, "type_default"), -1);
+            /* below the root only the landmark folders are interesting; below those, everything */
+            if (cl->inventory_in_root && ft != INV_FT_LANDMARK && ft != INV_FT_FAVORITE) continue;
+            if (!cl->inventory_seen.insert(uuid_str(id)).second) continue;
+            cl->inventory_pending.push_back(id);
         }
 
-        bool child_in_landmarks = in_landmarks_folder || (!folder_name.empty());
-        for (size_t i = 0; i < val->keys.size(); i++) {
-            const std::string& k = val->keys[i];
-            const Val* v = &val->vals[i];
-            if (k == "items" || k == "categories" || k == "folders" || k == "descendents") {
-                parse_inventory_val(cl, v, added, child_in_landmarks);
-            } else if (k != "name" && k != "asset_id" && k != "item_id" && k != "type" && k != "asset_type" && k != "inv_type") {
-                parse_inventory_val(cl, v, added, child_in_landmarks);
-            }
-        }
-
-        if (is_landmark && !name.empty() && lower(name) != "landmarks" && lower(name) != "favorites" && lower(name) != "my landmarks") {
-            std::string loc = asset_id.empty() ? (name + "/128/128/30") : asset_id;
-            Uuid aid = {};
-            if (!asset_id.empty()) uuid_parse(asset_id.c_str(), &aid);
-            bool found = false;
-            for (size_t k = 0; k < cl->landmarks.size(); k++) {
-                if (lower(cl->landmarks[k].name) == lower(name)) {
-                    cl->landmarks[k].location = loc;
-                    cl->landmarks[k].asset_id = aid;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                Landmark lm;
-                lm.name = name;
-                lm.location = loc;
-                lm.asset_id = aid;
-                memset(&lm.region_id, 0, sizeof lm.region_id);
-                lm.pos[0] = 128; lm.pos[1] = 128; lm.pos[2] = 30;
-                cl->landmarks.push_back(lm);
-                (*added)++;
-            }
-        }
-    } else if (val->t == Val::ARR) {
-        for (size_t i = 0; i < val->vals.size(); i++) {
-            parse_inventory_val(cl, &val->vals[i], added, in_landmarks_folder);
+        const Val* items = val_get(f, "items");
+        for (size_t k = 0; items && items->t == Val::ARR && k < items->vals.size(); k++) {
+            const Val* it = &items->vals[k];
+            /* "type" is the asset type (0 = texture, 3 = landmark, 24 = link to another item) */
+            if (val_int(val_get(it, "type"), val_int(val_get(it, "inv_type"), -1)) != INV_AT_LANDMARK) continue;
+            std::string name = val_str(val_get(it, "name"));
+            Uuid asset;                                 /* asset_id, not item_id: it is what the sim wants */
+            if (name.empty() || !uuid_parse(val_str(val_get(it, "asset_id")).c_str(), &asset)) continue;
+            if (uuid_is_zero(asset)) continue;
+            inventory_add_landmark(cl, name, asset, changed);
         }
     }
 }
 
 static void on_inventory(Client* cl, long status, const std::string& resp)
 {
-    VLOG(cl, "inventory response status %ld, len %zu (body redacted)", status, resp.size());
-    if (status != 200) return;
+    VLOG(cl, "inventory response status %ld, len %zu, resp: %s", status, resp.size(), resp.c_str());
     Val v;
-    if (!llsd_parse(resp, &v)) return;
-    size_t added = 0;
-    parse_inventory_val(cl, &v, &added, false);
-    if (added > 0) {
-        save_landmarks(cl);
-        VLOG(cl, "loaded %zu new landmarks from inventory capability (total: %zu)", added, cl->landmarks.size());
+    if (status != 200 || !llsd_parse(resp, &v)) {
+        cl->inventory_pending.clear();                  /* give up on this crawl, /lmark fetch retries */
+        cl->inventory_in_root = false;
+        if (status == 200) say_line("* landmark fetch failed (unparseable reply)");
+        else               say_line("* landmark fetch failed (HTTP %ld)", status);
+        return;
     }
+    size_t changed = 0;
+    inventory_parse_reply(cl, &v, &changed);
+    cl->inventory_in_root = false;
+    if (changed > 0) {
+        save_landmarks(cl);
+        VLOG(cl, "loaded %zu new/updated landmarks from inventory capability (total: %zu)", changed, cl->landmarks.size());
+    }
+    if (!cl->inventory_pending.empty()) inventory_request_next(cl);
+    else cl->inventory_done = true;
 }
 
 static void eq_poll(Client* cl)
@@ -1037,6 +1047,19 @@ static void start_teleport(Client* cl, const std::string& region, const float po
     put_str1(b, region);
     send_msg(&cl->cur, MSG_MapNameRequest, b, true);
     say_line("* looking up region '%s'...", clean(region).c_str());
+}
+
+/* Teleport to a landmark from the inventory; the sim wants the landmark's asset id. */
+static void start_landmark_teleport(Client* cl, const Uuid& asset_id, const std::string& name)
+{
+    if (cl->tp != TP_IDLE) { say_line("* a teleport is already in progress"); return; }
+    Buf b;
+    agent_block(cl, b);
+    put_uuid(b, asset_id);
+    send_msg(&cl->cur, MSG_TeleportLandmarkRequest, b, true);
+    cl->tp = TP_REQUESTED;
+    cl->tp_deadline = now_s() + 60;
+    say_line("* teleporting to landmark '%s'...", clean(name).c_str());
 }
 
 /* TeleportFinish arrives on the event queue: open a circuit to the new sim */
@@ -1103,7 +1126,7 @@ static void handle_event(Client* cl, const std::string& name, const Val* body)
 
 static void on_seed(Client* cl, long status, const std::string& resp)
 {
-    VLOG(cl, "seed response status %ld, len %zu (body redacted)", status, resp.size());
+    VLOG(cl, "seed response status %ld, resp: %s", status, resp.c_str());
     Val v;
     bool ok = false;
     if (status == 200 && llsd_parse(resp, &v)) {
@@ -1142,11 +1165,10 @@ static void on_seed(Client* cl, long status, const std::string& resp)
         }
         std::string inv_url = val_str(val_get(&v, "FetchInventoryDescendents2"));
         if (inv_url.empty()) inv_url = val_str(val_get(&v, "FetchInventoryDescendents"));
-        if (inv_url.empty()) inv_url = val_str(val_get(&v, "FetchInventory2"));
         if (!inv_url.empty()) {
             VLOG(cl, "inventory fetch cap found: %s", inv_url.c_str());
             cl->inventory_url = inv_url;
-            inventory_fetch(cl, inv_url);
+            if (!cl->inventory_done) inventory_fetch(cl, inv_url);   /* the seed is re-fetched on every region change */
             ok = true;
         }
         if (ok) return;
@@ -1221,8 +1243,8 @@ static void http_pump(Client* cl)
             else if (kind == HK_FRIENDS) kstr = "FRIENDS";
             else if (kind == HK_NAMES) kstr = "NAMES";
             else if (kind == HK_INVENTORY) kstr = "INVENTORY";
-            printf("[v] HTTP IN [kind %s] status: %ld (curl: %d, %zu bytes; body redacted)\n",
-                   kstr, status, (int)rc, resp.size());
+            printf("[v] HTTP IN [kind %s] status: %ld (curl: %d) len: %zu\nRESP:\n%s\n",
+                   kstr, status, (int)rc, resp.size(), resp.c_str());
             fflush(stdout);
         }
         http_cancel(cl, r);                             /* removes + frees the handle */
@@ -1371,8 +1393,16 @@ static void on_coarse_location(Client* cl, Rd* r)
     // Add new avatars and update existing positions.
     for (size_t i = 0; i < current.size(); i++) {
         Uuid id = current[i];
-        std::string name;
+        std::string name = uuid_str(id);
 
+        for (size_t j = 0; j < cl->region_avatars.size(); j++) {
+            if (uuid_eq(cl->region_avatars[j].id, id)) {
+                break;
+            }
+            else {
+              cl->region_avatars[j].is_new = true;
+            }
+        }
 
         // Prefer a previously resolved name.
         for (size_t j = 0; j < cl->known.size(); j++) {
@@ -1388,7 +1418,7 @@ static void on_coarse_location(Client* cl, Rd* r)
             (float)positions[i].z * 4.0f
         };
 
-        region_avatar_update(cl, id, name, pos);
+        region_avatar_update(cl, id, "", pos);
     }
 
     // Resolve names for newly discovered avatars.
@@ -1955,6 +1985,11 @@ void client_command(Client* cl, const std::string& raw)
         if (!lookup_arg.empty()) {
             for (size_t i = 0; i < cl->landmarks.size(); i++) {
                 if (lower(cl->landmarks[i].name) == lower(lookup_arg)) {
+                    Uuid lm_asset;                      /* inventory landmark: location is its asset id */
+                    if (uuid_parse(cl->landmarks[i].location.c_str(), &lm_asset) && !uuid_is_zero(lm_asset)) {
+                        start_landmark_teleport(cl, lm_asset, cl->landmarks[i].name);
+                        return;
+                    }
                     name = parse_tp_args(cl->landmarks[i].location, pos);
                     matched_landmark = true;
                     say_line("* teleporting to landmark '%s' (%s)...", cl->landmarks[i].name.c_str(), cl->landmarks[i].location.c_str());

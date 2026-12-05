@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <string>
 #include <vector>
+#include <set>
 #include <netinet/in.h>
 #include <curl/curl.h>
 
@@ -316,6 +317,11 @@ struct Client {
     std::string names_url;
     std::string inventory_url;
     Uuid        inventory_root_id;
+    /* landmark crawl: FetchInventoryDescendents2 only returns the direct children of a folder */
+    std::vector<Uuid>     inventory_pending;   /* folders still to request */
+    std::set<std::string> inventory_seen;      /* folder ids already queued (loop guard) */
+    bool        inventory_in_root;             /* the next reply is the inventory root's */
+    bool        inventory_done;                /* a crawl finished, don't redo it per region */
     bool        names_use_ids;
     bool        eq_have_ack;
     int64_t     eq_ack;

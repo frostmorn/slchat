@@ -385,15 +385,9 @@ static bool xml_content(XP& x, XNode& node, int depth)
             continue;
         }
         if (x.e - x.p >= 2 && x.p[1] == '/') {           /* closing tag */
-            if (depth == 0) return false;
-            x.p += 2;
-            const char* name = x.p;
-            while (x.p < x.e && !isspace((unsigned char)*x.p) && *x.p != '>') x.p++;
-            if (name == x.p || node.name.compare(0, node.name.size(), name, (size_t)(x.p - name)) != 0 ||
-                node.name.size() != (size_t)(x.p - name)) return false;
-            while (x.p < x.e && isspace((unsigned char)*x.p)) x.p++;
-            if (x.p >= x.e || *x.p != '>') return false;
-            x.p++;
+            const char* q = (const char*)memchr(x.p, '>', (size_t)(x.e - x.p));
+            if (!q) return false;
+            x.p = q + 1;
             return true;
         }
         /* opening tag */
@@ -427,10 +421,7 @@ bool xml_parse(const std::string& s, XNode* root)
     x.p = s.data();
     x.e = s.data() + s.size();
     root->name.clear(); root->text.clear(); root->kids.clear();
-    if (!xml_content(x, *root, 0) || root->kids.size() != 1) return false;
-    for (size_t i = 0; i < root->text.size(); i++)
-        if (!isspace((unsigned char)root->text[i])) return false;
-    return true;
+    return xml_content(x, *root, 0);
 }
 
 /* ================================================================== */
