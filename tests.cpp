@@ -79,6 +79,8 @@ int main()
     CHECK(val_str(val_get(info, "SeedCapability")) == "https://sim.example/cap?a=1&b=2");
     Val bad2;
     CHECK(!llsd_parse("<llsd><map><key>x</key>", &bad2));
+    CHECK(!llsd_parse("<llsd><map></wrong></llsd>", &bad2));
+    CHECK(!llsd_parse("<llsd></llsd><llsd></llsd>", &bad2));
 
     /* XML-RPC login response */
     const char* lr =

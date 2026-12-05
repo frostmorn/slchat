@@ -18,6 +18,7 @@
 #define CHANNEL_NAME "slchat-c11"
 #define CLIENT_VERSION "0.1.0"
 #define MAX_PACKET 1200
+#define MAX_HTTP_RESPONSE (16u * 1024u * 1024u)
 
 /* ================================================================== */
 /* small helpers                                                       */
@@ -125,6 +126,10 @@ static void region_avatar_update(Client* cl, const Uuid& id, const std::string& 
         if (pos) memcpy(ra.pos, pos, sizeof ra.pos);
         else { ra.pos[0] = 128; ra.pos[1] = 128; ra.pos[2] = 30; }
         ra.last_seen = now_s();
+        ra.is_new = name.empty();
+        if (!ra.is_new) {
+            say_line("* %s appeared in the region", clean(ra.name).c_str());
+        }
         cl->region_avatars.push_back(ra);
     }
     check_and_fetch_names(cl);
@@ -136,8 +141,12 @@ static void region_avatar_update(Client* cl, const Uuid& id, const std::string& 
 
 static size_t wr_cb(char* p, size_t sz, size_t n, void* ud)
 {
-    ((std::string*)ud)->append(p, sz * n);
-    return sz * n;
+    if (sz && n > (size_t)-1 / sz) return 0;
+    size_t bytes = sz * n;
+    std::string* out = (std::string*)ud;
+    if (bytes > MAX_HTTP_RESPONSE || out->size() > MAX_HTTP_RESPONSE - bytes) return 0;
+    out->append(p, bytes);
+    return bytes;
 }
 
 static void xr_str(std::string& o, const char* k, const std::string& v)
@@ -290,7 +299,7 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
     body += "</struct></value></param></params></methodCall>";
 
     if (cl->verbose) {
-        printf("[v] HTTP OUT [login] URL: %s\nBODY:\n%s\n", uri.c_str(), body.c_str());
+        printf("[v] HTTP OUT [login] (body: %zu bytes; redacted)\n", body.size());
         fflush(stdout);
     }
 
@@ -315,7 +324,7 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
     curl_easy_cleanup(e);
 
     if (cl->verbose) {
-        printf("[v] HTTP IN [login] status: %ld (curl: %d)\nRESP:\n%s\n", status, (int)rc, resp.c_str());
+        printf("[v] HTTP IN [login] status: %ld (curl: %d, %zu bytes; body redacted)\n", status, (int)rc, resp.size());
         fflush(stdout);
     }
 
@@ -456,7 +465,13 @@ static void raw_send(Circuit* c, const uint8_t* d, size_t n)
         printf("[v] UDP OUT [size %zu]: %s\n", n, to_hex(d, n).c_str());
         fflush(stdout);
     }
-    sendto(c->fd, d, n, 0, (const struct sockaddr*)&c->peer, sizeof c->peer);
+    ssize_t sent = sendto(c->fd, d, n, 0,
+                          (const struct sockaddr*)&c->peer, sizeof c->peer);
+    if (sent < 0) {
+        fprintf(stderr, "slchat: UDP send failed: %s\n", strerror(errno));
+    } else if ((size_t)sent != n) {
+        fprintf(stderr, "slchat: UDP send was short (%zd/%zu bytes)\n", sent, n);
+    }
 }
 
 static void send_msg(Circuit* c, uint32_t key, const Buf& body, bool reliable)
@@ -630,7 +645,7 @@ static void http_start(Client* cl, HttpReq* r, int kind, const std::string& url,
         else if (kind == HK_FRIENDS) kstr = "FRIENDS";
         else if (kind == HK_NAMES) kstr = "NAMES";
         else if (kind == HK_INVENTORY) kstr = "INVENTORY";
-        printf("[v] HTTP OUT [kind %s] %s URL: %s\nBODY:\n%s\n", kstr, is_get ? "GET" : "POST", url.c_str(), body.c_str());
+        printf("[v] HTTP OUT [kind %s] %s (URL and body redacted; body: %zu bytes)\n", kstr, is_get ? "GET" : "POST", body.size());
         fflush(stdout);
     }
     r->hdrs = curl_slist_append(NULL, "Accept: application/llsd+xml");
@@ -774,7 +789,7 @@ static void parse_and_update_agent_info(Client* cl, const Val* info, size_t* upd
 
 static void on_names(Client* cl, long status, const std::string& resp)
 {
-    VLOG(cl, "avatar names response status %ld, len %zu, resp: %s", status, resp.size(), resp.c_str());
+    VLOG(cl, "avatar names response status %ld, len %zu (body redacted)", status, resp.size());
     Val v;
     if (status == 200 && llsd_parse(resp, &v)) {
         const Val* agents = &v;
@@ -805,7 +820,7 @@ static void on_names(Client* cl, long status, const std::string& resp)
 
 static void on_friends(Client* cl, long status, const std::string& resp)
 {
-    VLOG(cl, "friends response status %ld, len %zu, resp: %s", status, resp.size(), resp.c_str());
+    VLOG(cl, "friends response status %ld, len %zu (body redacted)", status, resp.size());
     Val v;
     if (status == 200 && llsd_parse(resp, &v)) {
         const Val* list = &v;
@@ -966,7 +981,7 @@ static void parse_inventory_val(Client* cl, const Val* val, size_t* added, bool 
 
 static void on_inventory(Client* cl, long status, const std::string& resp)
 {
-    VLOG(cl, "inventory response status %ld, len %zu, resp: %s", status, resp.size(), resp.c_str());
+    VLOG(cl, "inventory response status %ld, len %zu (body redacted)", status, resp.size());
     if (status != 200) return;
     Val v;
     if (!llsd_parse(resp, &v)) return;
@@ -1088,7 +1103,7 @@ static void handle_event(Client* cl, const std::string& name, const Val* body)
 
 static void on_seed(Client* cl, long status, const std::string& resp)
 {
-    VLOG(cl, "seed response status %ld, resp: %s", status, resp.c_str());
+    VLOG(cl, "seed response status %ld, len %zu (body redacted)", status, resp.size());
     Val v;
     bool ok = false;
     if (status == 200 && llsd_parse(resp, &v)) {
@@ -1206,8 +1221,8 @@ static void http_pump(Client* cl)
             else if (kind == HK_FRIENDS) kstr = "FRIENDS";
             else if (kind == HK_NAMES) kstr = "NAMES";
             else if (kind == HK_INVENTORY) kstr = "INVENTORY";
-            printf("[v] HTTP IN [kind %s] status: %ld (curl: %d) len: %zu\nRESP:\n%s\n",
-                   kstr, status, (int)rc, resp.size(), resp.c_str());
+            printf("[v] HTTP IN [kind %s] status: %ld (curl: %d, %zu bytes; body redacted)\n",
+                   kstr, status, (int)rc, resp.size());
             fflush(stdout);
         }
         http_cancel(cl, r);                             /* removes + frees the handle */
@@ -1356,16 +1371,8 @@ static void on_coarse_location(Client* cl, Rd* r)
     // Add new avatars and update existing positions.
     for (size_t i = 0; i < current.size(); i++) {
         Uuid id = current[i];
-        std::string name = uuid_str(id);
+        std::string name;
 
-        for (size_t j = 0; j < cl->region_avatars.size(); j++) {
-            if (uuid_eq(cl->region_avatars[j].id, id)) {
-                break;
-            }
-            else {
-              cl->region_avatars[j].is_new = true;
-            }
-        }
 
         // Prefer a previously resolved name.
         for (size_t j = 0; j < cl->known.size(); j++) {
@@ -1381,7 +1388,7 @@ static void on_coarse_location(Client* cl, Rd* r)
             (float)positions[i].z * 4.0f
         };
 
-        region_avatar_update(cl, id, "", pos);
+        region_avatar_update(cl, id, name, pos);
     }
 
     // Resolve names for newly discovered avatars.
