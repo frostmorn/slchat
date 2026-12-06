@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <set>
+#include <map>
 #include <netinet/in.h>
 #include <curl/curl.h>
 
@@ -272,6 +273,19 @@ struct Landmark {
     Uuid        region_id;
     float       pos[3];
 };
+struct InventoryFolder {
+    Uuid        id;
+    Uuid        parent_id;
+    std::string name;
+};
+struct InventoryItem {
+    Uuid        id;
+    Uuid        folder_id;
+    std::string name;
+    int         type;
+    int         inv_type;
+    Uuid        asset_id;
+};
 struct RegionAvatar {
     Uuid id;
     std::string name;
@@ -345,6 +359,8 @@ struct Client {
     std::vector<Friend> friends;
     std::vector<RegionAvatar> region_avatars;
     std::vector<Landmark> landmarks;
+    std::map<std::string, InventoryFolder> inventory_folders;
+    std::vector<InventoryItem> inventory_items;
 
     int         verbose;
     bool        logging_out;

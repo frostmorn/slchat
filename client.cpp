@@ -944,14 +944,37 @@ static void inventory_add_landmark(Client* cl, const std::string& name, const Uu
     (*changed)++;
 }
 
+static std::string get_inventory_item_path(const Client* cl, const InventoryItem& item)
+{
+    std::vector<std::string> parts;
+    parts.push_back(item.name);
+    Uuid curr_id = item.folder_id;
+    int depth = 0;
+    while (!uuid_is_zero(curr_id) && depth < 32) {
+        auto it = cl->inventory_folders.find(uuid_str(curr_id));
+        if (it == cl->inventory_folders.end()) break;
+        parts.push_back(it->second.name);
+        curr_id = it->second.parent_id;
+        depth++;
+    }
+    std::string path;
+    for (int i = (int)parts.size() - 1; i >= 0; i--) {
+        path += "/" + parts[i];
+    }
+    return path.empty() ? "/" + item.name : path;
+}
+
 /* One FetchInventoryDescendents2 reply: {folders: [{categories: [...], items: [...]}, ...]}.
- * Queues subfolders still to visit and records landmark items. */
+ * Queues subfolders and populates inventory tree (folders and items). */
 static void inventory_parse_reply(Client* cl, const Val* root, size_t* changed)
 {
     const Val* folders = val_get(root, "folders");
     if (!folders || folders->t != Val::ARR) return;
     for (size_t i = 0; i < folders->vals.size(); i++) {
         const Val* f = &folders->vals[i];
+        Uuid parent_folder_id;
+        const Val* pfv = val_get(f, "folder_id");
+        if (pfv) uuid_parse(val_str(pfv).c_str(), &parent_folder_id);
 
         const Val* cats = val_get(f, "categories");
         for (size_t k = 0; cats && cats->t == Val::ARR && k < cats->vals.size(); k++) {
@@ -960,23 +983,72 @@ static void inventory_parse_reply(Client* cl, const Val* root, size_t* changed)
             if (!idv) idv = val_get(c, "folder_id");
             Uuid id;
             if (!idv || !uuid_parse(val_str(idv).c_str(), &id)) continue;
-            int64_t ft = val_int(val_get(c, "type_default"), -1);
-            /* below the root only the landmark folders are interesting; below those, everything */
-            if (cl->inventory_in_root && ft != INV_FT_LANDMARK && ft != INV_FT_FAVORITE) continue;
-            if (!cl->inventory_seen.insert(uuid_str(id)).second) continue;
-            cl->inventory_pending.push_back(id);
+            std::string name = val_str(val_get(c, "name"));
+
+            Uuid p_id = parent_folder_id;
+            const Val* pidv = val_get(c, "parent_id");
+            if (pidv) {
+                uuid_parse(val_str(pidv).c_str(), &p_id);
+            }
+
+            InventoryFolder folder;
+            folder.id = id;
+            folder.parent_id = p_id;
+            folder.name = name.empty() ? "Folder" : name;
+            cl->inventory_folders[uuid_str(id)] = folder;
+
+            if (!uuid_is_zero(id) && cl->inventory_seen.insert(uuid_str(id)).second) {
+                cl->inventory_pending.push_back(id);
+            }
         }
 
         const Val* items = val_get(f, "items");
         for (size_t k = 0; items && items->t == Val::ARR && k < items->vals.size(); k++) {
             const Val* it = &items->vals[k];
-            /* "type" is the asset type (0 = texture, 3 = landmark, 24 = link to another item) */
-            if (val_int(val_get(it, "type"), val_int(val_get(it, "inv_type"), -1)) != INV_AT_LANDMARK) continue;
+            const Val* idv = val_get(it, "item_id");
+            Uuid item_id;
+            if (!idv || !uuid_parse(val_str(idv).c_str(), &item_id)) continue;
+
             std::string name = val_str(val_get(it, "name"));
-            Uuid asset;                                 /* asset_id, not item_id: it is what the sim wants */
-            if (name.empty() || !uuid_parse(val_str(val_get(it, "asset_id")).c_str(), &asset)) continue;
-            if (uuid_is_zero(asset)) continue;
-            inventory_add_landmark(cl, name, asset, changed);
+            if (name.empty()) name = "Item";
+            int type = val_int(val_get(it, "type"), -1);
+            int inv_type = val_int(val_get(it, "inv_type"), -1);
+            Uuid asset_id;
+            const Val* asv = val_get(it, "asset_id");
+            if (asv) uuid_parse(val_str(asv).c_str(), &asset_id);
+
+            Uuid f_id = parent_folder_id;
+            const Val* fidv = val_get(it, "folder_id");
+            if (fidv) uuid_parse(val_str(fidv).c_str(), &f_id);
+
+            bool found_item = false;
+            for (size_t idx = 0; idx < cl->inventory_items.size(); idx++) {
+                if (uuid_eq(cl->inventory_items[idx].id, item_id)) {
+                    cl->inventory_items[idx].name = name;
+                    cl->inventory_items[idx].folder_id = f_id;
+                    cl->inventory_items[idx].type = type;
+                    cl->inventory_items[idx].inv_type = inv_type;
+                    cl->inventory_items[idx].asset_id = asset_id;
+                    found_item = true;
+                    break;
+                }
+            }
+            if (!found_item) {
+                InventoryItem inv_item;
+                inv_item.id = item_id;
+                inv_item.folder_id = f_id;
+                inv_item.name = name;
+                inv_item.type = type;
+                inv_item.inv_type = inv_type;
+                inv_item.asset_id = asset_id;
+                cl->inventory_items.push_back(inv_item);
+            }
+
+            if (type == INV_AT_LANDMARK || inv_type == INV_AT_LANDMARK) {
+                if (!uuid_is_zero(asset_id)) {
+                    inventory_add_landmark(cl, name, asset_id, changed);
+                }
+            }
         }
     }
 }
@@ -1980,6 +2052,9 @@ static void print_help()
     say_line("/friend add <who> add friend");
     say_line("/friend remove <who> remove friend");
     say_line("/lmark [list|add|remove|info|fetch] manage landmarks");
+    say_line("/obj_seek <name>  search inventory items and show full tree paths");
+    say_line("/attach <name>    attach an object from inventory");
+    say_line("/detach <name>    detach an object into inventory");
     say_line("/where            current region and position");
     say_line("/quit             log out");
 }
@@ -2310,6 +2385,85 @@ void client_command(Client* cl, const std::string& raw)
                              uuid_str(cl->friends[i].id).c_str());
             }
         }
+    }
+    else if (cmd == "/obj_seek") {
+        if (arg.empty()) {
+            say_line("* usage: /obj_seek <object_name>");
+            return;
+        }
+        std::string query = lower(arg);
+        size_t found_count = 0;
+        for (size_t i = 0; i < cl->inventory_items.size(); i++) {
+            const auto& item = cl->inventory_items[i];
+            if (lower(item.name).find(query) != std::string::npos) {
+                std::string path = get_inventory_item_path(cl, item);
+                say_line("  %s -> path: %s (type: %d, id: %s)",
+                         clean(item.name).c_str(), path.c_str(), item.type, uuid_str(item.id).c_str());
+                found_count++;
+                if (found_count >= 20) {
+                    say_line("* (showing first 20 matches)");
+                    break;
+                }
+            }
+        }
+        if (found_count == 0) {
+            say_line("* no inventory items matching '%s'", arg.c_str());
+        }
+    }
+    else if (cmd == "/attach") {
+        if (arg.empty()) {
+            say_line("* usage: /attach <object_name>");
+            return;
+        }
+        std::string query = lower(arg);
+        const InventoryItem* target = nullptr;
+        for (size_t i = 0; i < cl->inventory_items.size(); i++) {
+            if (lower(cl->inventory_items[i].name) == query ||
+                lower(cl->inventory_items[i].name).find(query) != std::string::npos) {
+                target = &cl->inventory_items[i];
+                break;
+            }
+        }
+        if (!target) {
+            say_line("* inventory item not found: %s", arg.c_str());
+            return;
+        }
+        Buf b;
+        put_uuid(b, cl->agent_id);
+        put_uuid(b, cl->session_id);
+        put_uuid(b, target->id);
+        put_uuid(b, cl->agent_id);
+        put_u8(b, 0);
+        put_u32(b, 0);
+        put_u32(b, 0);
+        put_u32(b, 0);
+        put_u32(b, 0);
+        send_msg(&cl->cur, MSG_RezSingleAttachmentFromInv, b, true);
+        say_line("* attaching '%s' (%s)...", target->name.c_str(), uuid_str(target->id).c_str());
+    }
+    else if (cmd == "/detach") {
+        if (arg.empty()) {
+            say_line("* usage: /detach <object_name>");
+            return;
+        }
+        std::string query = lower(arg);
+        const InventoryItem* target = nullptr;
+        for (size_t i = 0; i < cl->inventory_items.size(); i++) {
+            if (lower(cl->inventory_items[i].name) == query ||
+                lower(cl->inventory_items[i].name).find(query) != std::string::npos) {
+                target = &cl->inventory_items[i];
+                break;
+            }
+        }
+        if (!target) {
+            say_line("* inventory item not found for detach: %s", arg.c_str());
+            return;
+        }
+        Buf b;
+        put_uuid(b, cl->agent_id);
+        put_uuid(b, target->id);
+        send_msg(&cl->cur, MSG_DetachAttachmentIntoInv, b, true);
+        say_line("* detaching '%s' (%s)...", target->name.c_str(), uuid_str(target->id).c_str());
     }
     else if (cmd == "/where") {
         say_line("* %s <%.0f, %.0f, %.0f>", clean(cl->cur.sim_name).c_str(), cl->pos[0], cl->pos[1], cl->pos[2]);
