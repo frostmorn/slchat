@@ -254,7 +254,7 @@ def main():
     except subprocess.TimeoutExpired: p.kill(); rc = -1; fails.append('client did not exit after logout')
     check(rc == 0, 'exit code 0 (got %s)' % rc)
     A.stop = B.stop = True
-    if '-q' not in sys.argv or fails:
+    if '-q' not in sys.argv:
         print('\n'.join('  | ' + l for l in out))
     print('FAILED:\n  ' + '\n  '.join(fails) if fails else 'END-TO-END OK')
     return 1 if fails else 0

@@ -361,6 +361,7 @@ struct Client {
     std::vector<Landmark> landmarks;
     std::map<std::string, InventoryFolder> inventory_folders;
     std::vector<InventoryItem> inventory_items;
+    std::string current_inv_path = "/";
 
     int         verbose;
     bool        logging_out;
@@ -371,6 +372,8 @@ struct Client {
 extern void (*g_output_cb)(const std::string& line);
 
 /* client.cpp */
+std::string get_inventory_item_path(const Client* cl, const InventoryItem& item);
+std::string get_inventory_folder_path(const Client* cl, const Uuid& folder_id);
 double now_s();
 bool   client_login(Client* cl, const std::string& uri, const std::string& user,
                     const std::string& password, const std::string& start,

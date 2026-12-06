@@ -944,7 +944,7 @@ static void inventory_add_landmark(Client* cl, const std::string& name, const Uu
     (*changed)++;
 }
 
-static std::string get_inventory_item_path(const Client* cl, const InventoryItem& item)
+std::string get_inventory_item_path(const Client* cl, const InventoryItem& item)
 {
     std::vector<std::string> parts;
     parts.push_back(item.name);
@@ -962,6 +962,101 @@ static std::string get_inventory_item_path(const Client* cl, const InventoryItem
         path += "/" + parts[i];
     }
     return path.empty() ? "/" + item.name : path;
+}
+
+std::string get_inventory_folder_path(const Client* cl, const Uuid& folder_id)
+{
+    if (uuid_is_zero(folder_id)) return "/";
+    std::vector<std::string> parts;
+    Uuid curr_id = folder_id;
+    int depth = 0;
+    while (!uuid_is_zero(curr_id) && depth < 32) {
+        auto it = cl->inventory_folders.find(uuid_str(curr_id));
+        if (it == cl->inventory_folders.end()) break;
+        parts.push_back(it->second.name);
+        curr_id = it->second.parent_id;
+        depth++;
+    }
+    std::string path;
+    for (int i = (int)parts.size() - 1; i >= 0; i--) {
+        path += "/" + parts[i];
+    }
+    return path.empty() ? "/" : path;
+}
+
+static const InventoryFolder* find_folder_by_path(const Client* cl, const std::string& query_raw)
+{
+    std::string q = trim(query_raw);
+    if (q.empty() || q == "/" || q == ".") {
+        for (auto const& pair : cl->inventory_folders) {
+            if (uuid_is_zero(pair.second.parent_id) || uuid_eq(pair.second.id, cl->inventory_root_id)) {
+                return &pair.second;
+            }
+        }
+        if (!cl->inventory_folders.empty()) {
+            return &cl->inventory_folders.begin()->second;
+        }
+        return nullptr;
+    }
+
+    std::string q_lower = lower(q);
+    for (auto const& pair : cl->inventory_folders) {
+        std::string fpath = lower(get_inventory_folder_path(cl, pair.second.id));
+        if (fpath == q_lower || fpath == "/" + q_lower) {
+            return &pair.second;
+        }
+    }
+    for (auto const& pair : cl->inventory_folders) {
+        if (lower(pair.second.name) == q_lower) {
+            return &pair.second;
+        }
+    }
+    for (auto const& pair : cl->inventory_folders) {
+        std::string fpath = lower(get_inventory_folder_path(cl, pair.second.id));
+        if (fpath.find(q_lower) != std::string::npos || lower(pair.second.name).find(q_lower) != std::string::npos) {
+            return &pair.second;
+        }
+    }
+    return nullptr;
+}
+
+static const Landmark* find_landmark(const Client* cl, const std::string& query_raw)
+{
+    std::string q = lower(trim(query_raw));
+    if (q.empty()) return nullptr;
+    for (size_t i = 0; i < cl->landmarks.size(); i++) {
+        if (lower(cl->landmarks[i].name) == q) return &cl->landmarks[i];
+    }
+    for (size_t i = 0; i < cl->landmarks.size(); i++) {
+        if (lower(cl->landmarks[i].name).find(q) != std::string::npos ||
+            lower(cl->landmarks[i].location).find(q) != std::string::npos) {
+            return &cl->landmarks[i];
+        }
+    }
+    return nullptr;
+}
+
+static const InventoryItem* find_inventory_item(const Client* cl, const std::string& query_raw)
+{
+    std::string q = lower(trim(query_raw));
+    if (q.empty()) return nullptr;
+    for (size_t i = 0; i < cl->inventory_items.size(); i++) {
+        if (lower(get_inventory_item_path(cl, cl->inventory_items[i])) == q) {
+            return &cl->inventory_items[i];
+        }
+    }
+    for (size_t i = 0; i < cl->inventory_items.size(); i++) {
+        if (lower(cl->inventory_items[i].name) == q) {
+            return &cl->inventory_items[i];
+        }
+    }
+    for (size_t i = 0; i < cl->inventory_items.size(); i++) {
+        std::string path = lower(get_inventory_item_path(cl, cl->inventory_items[i]));
+        if (path.find(q) != std::string::npos || lower(cl->inventory_items[i].name).find(q) != std::string::npos) {
+            return &cl->inventory_items[i];
+        }
+    }
+    return nullptr;
 }
 
 /* One FetchInventoryDescendents2 reply: {folders: [{categories: [...], items: [...]}, ...]}.
@@ -2052,9 +2147,11 @@ static void print_help()
     say_line("/friend add <who> add friend");
     say_line("/friend remove <who> remove friend");
     say_line("/lmark [list|add|remove|info|fetch] manage landmarks");
-    say_line("/obj_seek <name>  search inventory items and show full tree paths");
-    say_line("/attach <name>    attach an object from inventory");
-    say_line("/detach <name>    detach an object into inventory");
+    say_line("/lsinv [path]     list folder contents (ls-like directory view)");
+    say_line("/cd [path]        change current inventory path");
+    say_line("/objseek <name>   search inventory items and show full tree paths");
+    say_line("/attach <name>    attach an object by name or full path");
+    say_line("/detach <name>    detach an object by name or full path");
     say_line("/where            current region and position");
     say_line("/quit             log out");
 }
@@ -2091,18 +2188,16 @@ void client_command(Client* cl, const std::string& raw)
         std::string lookup_arg = trim(arg);
         bool matched_landmark = false;
         if (!lookup_arg.empty()) {
-            for (size_t i = 0; i < cl->landmarks.size(); i++) {
-                if (lower(cl->landmarks[i].name) == lower(lookup_arg)) {
-                    Uuid lm_asset;                      /* inventory landmark: location is its asset id */
-                    if (uuid_parse(cl->landmarks[i].location.c_str(), &lm_asset) && !uuid_is_zero(lm_asset)) {
-                        start_landmark_teleport(cl, lm_asset, cl->landmarks[i].name);
-                        return;
-                    }
-                    name = parse_tp_args(cl->landmarks[i].location, pos);
-                    matched_landmark = true;
-                    say_line("* teleporting to landmark '%s' (%s)...", cl->landmarks[i].name.c_str(), cl->landmarks[i].location.c_str());
-                    break;
+            const Landmark* lm = find_landmark(cl, lookup_arg);
+            if (lm) {
+                Uuid lm_asset;                      /* inventory landmark: location is its asset id */
+                if (uuid_parse(lm->location.c_str(), &lm_asset) && !uuid_is_zero(lm_asset)) {
+                    start_landmark_teleport(cl, lm_asset, lm->name);
+                    return;
                 }
+                name = parse_tp_args(lm->location, pos);
+                matched_landmark = true;
+                say_line("* teleporting to landmark '%s' (%s)...", lm->name.c_str(), lm->location.c_str());
             }
         }
         if (!matched_landmark) {
@@ -2161,15 +2256,18 @@ void client_command(Client* cl, const std::string& raw)
                 say_line("* usage: /lmark remove <name>");
                 return;
             }
+            const Landmark* lm = find_landmark(cl, subarg);
             bool removed = false;
-            for (auto it = cl->landmarks.begin(); it != cl->landmarks.end(); ) {
-                if (lower(it->name) == lower(subarg)) {
-                    say_line("* removed landmark: %s", it->name.c_str());
-                    it = cl->landmarks.erase(it);
-                    removed = true;
-                    break;
-                } else {
-                    it++;
+            if (lm) {
+                for (auto it = cl->landmarks.begin(); it != cl->landmarks.end(); ) {
+                    if (it->name == lm->name) {
+                        say_line("* removed landmark: %s", it->name.c_str());
+                        it = cl->landmarks.erase(it);
+                        removed = true;
+                        break;
+                    } else {
+                        it++;
+                    }
                 }
             }
             if (removed) save_landmarks(cl);
@@ -2180,23 +2278,20 @@ void client_command(Client* cl, const std::string& raw)
                 say_line("* usage: /lmark info <name>");
                 return;
             }
-            bool found = false;
-            for (size_t i = 0; i < cl->landmarks.size(); i++) {
-                if (lower(cl->landmarks[i].name) == lower(subarg)) {
-                    found = true;
-                    say_line("Landmark: %s", cl->landmarks[i].name.c_str());
-                    say_line("  Location: %s", cl->landmarks[i].location.c_str());
-                    if (!uuid_is_zero(cl->landmarks[i].asset_id)) {
-                        say_line("  Asset ID: %s", uuid_str(cl->landmarks[i].asset_id).c_str());
-                    }
-                    if (!uuid_is_zero(cl->landmarks[i].region_id)) {
-                        say_line("  Region ID: %s", uuid_str(cl->landmarks[i].region_id).c_str());
-                    }
-                    say_line("  Local Pos: %.1f, %.1f, %.1f", cl->landmarks[i].pos[0], cl->landmarks[i].pos[1], cl->landmarks[i].pos[2]);
-                    break;
+            const Landmark* lm = find_landmark(cl, subarg);
+            if (lm) {
+                say_line("Landmark: %s", lm->name.c_str());
+                say_line("  Location: %s", lm->location.c_str());
+                if (!uuid_is_zero(lm->asset_id)) {
+                    say_line("  Asset ID: %s", uuid_str(lm->asset_id).c_str());
                 }
+                if (!uuid_is_zero(lm->region_id)) {
+                    say_line("  Region ID: %s", uuid_str(lm->region_id).c_str());
+                }
+                say_line("  Local Pos: %.1f, %.1f, %.1f", lm->pos[0], lm->pos[1], lm->pos[2]);
+            } else {
+                say_line("* landmark not found: %s", subarg.c_str());
             }
-            if (!found) say_line("* landmark not found: %s", subarg.c_str());
         }
         else if (subcmd == "fetch") {
             if (cl->inventory_url.empty()) {
@@ -2386,19 +2481,64 @@ void client_command(Client* cl, const std::string& raw)
             }
         }
     }
-    else if (cmd == "/obj_seek") {
+    else if (cmd == "/lsinv" || cmd == "/ls") {
+        std::string path_arg = arg;
+        if (path_arg.empty()) {
+            path_arg = cl->current_inv_path;
+        }
+        const InventoryFolder* folder = find_folder_by_path(cl, path_arg);
+        if (!folder) {
+            say_line("* inventory folder not found: %s", arg.c_str());
+            return;
+        }
+        std::string fpath = get_inventory_folder_path(cl, folder->id);
+        say_line("* contents of %s:", fpath.c_str());
+
+        size_t count = 0;
+        for (auto const& pair : cl->inventory_folders) {
+            if (uuid_eq(pair.second.parent_id, folder->id)) {
+                say_line("  [dir]  %s/", pair.second.name.c_str());
+                count++;
+            }
+        }
+        for (size_t i = 0; i < cl->inventory_items.size(); i++) {
+            const auto& item = cl->inventory_items[i];
+            if (uuid_eq(item.folder_id, folder->id)) {
+                say_line("  [item] %s (type: %d, id: %s)",
+                         clean(item.name).c_str(), item.type, uuid_str(item.id).c_str());
+                count++;
+            }
+        }
+        if (count == 0) {
+            say_line("  (empty)");
+        }
+    }
+    else if (cmd == "/cd") {
+        std::string path_arg = trim(arg);
+        if (path_arg.empty()) {
+            path_arg = "/";
+        }
+        const InventoryFolder* folder = find_folder_by_path(cl, path_arg);
+        if (!folder) {
+            say_line("* inventory folder not found: %s", arg.c_str());
+            return;
+        }
+        cl->current_inv_path = get_inventory_folder_path(cl, folder->id);
+        say_line("* current inventory path: %s", cl->current_inv_path.c_str());
+    }
+    else if (cmd == "/objseek") {
         if (arg.empty()) {
-            say_line("* usage: /obj_seek <object_name>");
+            say_line("* usage: /objseek <object_name or path>");
             return;
         }
         std::string query = lower(arg);
         size_t found_count = 0;
         for (size_t i = 0; i < cl->inventory_items.size(); i++) {
             const auto& item = cl->inventory_items[i];
-            if (lower(item.name).find(query) != std::string::npos) {
-                std::string path = get_inventory_item_path(cl, item);
+            std::string path = lower(get_inventory_item_path(cl, item));
+            if (path.find(query) != std::string::npos || lower(item.name).find(query) != std::string::npos) {
                 say_line("  %s -> path: %s (type: %d, id: %s)",
-                         clean(item.name).c_str(), path.c_str(), item.type, uuid_str(item.id).c_str());
+                         clean(item.name).c_str(), get_inventory_item_path(cl, item).c_str(), item.type, uuid_str(item.id).c_str());
                 found_count++;
                 if (found_count >= 20) {
                     say_line("* (showing first 20 matches)");
@@ -2412,18 +2552,10 @@ void client_command(Client* cl, const std::string& raw)
     }
     else if (cmd == "/attach") {
         if (arg.empty()) {
-            say_line("* usage: /attach <object_name>");
+            say_line("* usage: /attach <object_name or path>");
             return;
         }
-        std::string query = lower(arg);
-        const InventoryItem* target = nullptr;
-        for (size_t i = 0; i < cl->inventory_items.size(); i++) {
-            if (lower(cl->inventory_items[i].name) == query ||
-                lower(cl->inventory_items[i].name).find(query) != std::string::npos) {
-                target = &cl->inventory_items[i];
-                break;
-            }
-        }
+        const InventoryItem* target = find_inventory_item(cl, arg);
         if (!target) {
             say_line("* inventory item not found: %s", arg.c_str());
             return;
@@ -2439,22 +2571,14 @@ void client_command(Client* cl, const std::string& raw)
         put_u32(b, 0);
         put_u32(b, 0);
         send_msg(&cl->cur, MSG_RezSingleAttachmentFromInv, b, true);
-        say_line("* attaching '%s' (%s)...", target->name.c_str(), uuid_str(target->id).c_str());
+        say_line("* attaching '%s' (%s) at path: %s...", target->name.c_str(), uuid_str(target->id).c_str(), get_inventory_item_path(cl, *target).c_str());
     }
     else if (cmd == "/detach") {
         if (arg.empty()) {
-            say_line("* usage: /detach <object_name>");
+            say_line("* usage: /detach <object_name or path>");
             return;
         }
-        std::string query = lower(arg);
-        const InventoryItem* target = nullptr;
-        for (size_t i = 0; i < cl->inventory_items.size(); i++) {
-            if (lower(cl->inventory_items[i].name) == query ||
-                lower(cl->inventory_items[i].name).find(query) != std::string::npos) {
-                target = &cl->inventory_items[i];
-                break;
-            }
-        }
+        const InventoryItem* target = find_inventory_item(cl, arg);
         if (!target) {
             say_line("* inventory item not found for detach: %s", arg.c_str());
             return;
@@ -2463,7 +2587,7 @@ void client_command(Client* cl, const std::string& raw)
         put_uuid(b, cl->agent_id);
         put_uuid(b, target->id);
         send_msg(&cl->cur, MSG_DetachAttachmentIntoInv, b, true);
-        say_line("* detaching '%s' (%s)...", target->name.c_str(), uuid_str(target->id).c_str());
+        say_line("* detaching '%s' (%s) at path: %s...", target->name.c_str(), uuid_str(target->id).c_str(), get_inventory_item_path(cl, *target).c_str());
     }
     else if (cmd == "/where") {
         say_line("* %s <%.0f, %.0f, %.0f>", clean(cl->cur.sim_name).c_str(), cl->pos[0], cl->pos[1], cl->pos[2]);
