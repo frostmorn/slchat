@@ -391,6 +391,11 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
         const Val* fid = val_get(root_map, "folder_id");
         if (fid && fid->t == Val::STR) {
             uuid_parse(fid->s.c_str(), &cl->inventory_root_id);
+            InventoryFolder root_f;
+            root_f.id = cl->inventory_root_id;
+            memset(&root_f.parent_id, 0, sizeof root_f.parent_id);
+            root_f.name = "My Inventory";
+            cl->inventory_folders[uuid_str(cl->inventory_root_id)] = root_f;
             VLOG(cl, "inventory root folder id: %s", uuid_str(cl->inventory_root_id).c_str());
         }
     }
@@ -944,33 +949,13 @@ static void inventory_add_landmark(Client* cl, const std::string& name, const Uu
     (*changed)++;
 }
 
-std::string get_inventory_item_path(const Client* cl, const InventoryItem& item)
-{
-    std::vector<std::string> parts;
-    parts.push_back(item.name);
-    Uuid curr_id = item.folder_id;
-    int depth = 0;
-    while (!uuid_is_zero(curr_id) && depth < 32) {
-        auto it = cl->inventory_folders.find(uuid_str(curr_id));
-        if (it == cl->inventory_folders.end()) break;
-        parts.push_back(it->second.name);
-        curr_id = it->second.parent_id;
-        depth++;
-    }
-    std::string path;
-    for (int i = (int)parts.size() - 1; i >= 0; i--) {
-        path += "/" + parts[i];
-    }
-    return path.empty() ? "/" + item.name : path;
-}
-
 std::string get_inventory_folder_path(const Client* cl, const Uuid& folder_id)
 {
-    if (uuid_is_zero(folder_id)) return "/";
+    if (uuid_is_zero(folder_id) || uuid_eq(folder_id, cl->inventory_root_id)) return "/";
     std::vector<std::string> parts;
     Uuid curr_id = folder_id;
     int depth = 0;
-    while (!uuid_is_zero(curr_id) && depth < 32) {
+    while (!uuid_is_zero(curr_id) && !uuid_eq(curr_id, cl->inventory_root_id) && depth < 32) {
         auto it = cl->inventory_folders.find(uuid_str(curr_id));
         if (it == cl->inventory_folders.end()) break;
         parts.push_back(it->second.name);
@@ -984,39 +969,80 @@ std::string get_inventory_folder_path(const Client* cl, const Uuid& folder_id)
     return path.empty() ? "/" : path;
 }
 
+std::string get_inventory_item_path(const Client* cl, const InventoryItem& item)
+{
+    std::string folder_path = get_inventory_folder_path(cl, item.folder_id);
+    if (folder_path == "/") return "/" + item.name;
+    return folder_path + "/" + item.name;
+}
+
 static const InventoryFolder* find_folder_by_path(const Client* cl, const std::string& query_raw)
 {
     std::string q = trim(query_raw);
     if (q.empty() || q == "/" || q == ".") {
-        for (auto const& pair : cl->inventory_folders) {
-            if (uuid_is_zero(pair.second.parent_id) || uuid_eq(pair.second.id, cl->inventory_root_id)) {
-                return &pair.second;
+        if (!uuid_is_zero(cl->inventory_root_id)) {
+            auto it = cl->inventory_folders.find(uuid_str(cl->inventory_root_id));
+            if (it != cl->inventory_folders.end()) {
+                return &it->second;
             }
         }
-        if (!cl->inventory_folders.empty()) {
-            return &cl->inventory_folders.begin()->second;
+        for (auto const& pair : cl->inventory_folders) {
+            if (uuid_is_zero(pair.second.parent_id)) {
+                return &pair.second;
+            }
         }
         return nullptr;
     }
 
+    if (q == "..") {
+        if (cl->current_inv_path == "/" || cl->current_inv_path.empty()) {
+            return find_folder_by_path(cl, "/");
+        }
+        size_t last_slash = cl->current_inv_path.find_last_of('/');
+        if (last_slash == 0 || last_slash == std::string::npos) {
+            return find_folder_by_path(cl, "/");
+        }
+        std::string parent_path = cl->current_inv_path.substr(0, last_slash);
+        if (parent_path.empty()) parent_path = "/";
+        return find_folder_by_path(cl, parent_path);
+    }
+
     std::string q_lower = lower(q);
+
+    if (q[0] == '/') {
+        for (auto const& pair : cl->inventory_folders) {
+            std::string fpath = lower(get_inventory_folder_path(cl, pair.second.id));
+            if (fpath == q_lower) {
+                return &pair.second;
+            }
+        }
+        return nullptr;
+    }
+
+    if (!cl->current_inv_path.empty() && cl->current_inv_path != "/") {
+        std::string rel_path = cl->current_inv_path + "/" + q;
+        for (auto const& pair : cl->inventory_folders) {
+            std::string fpath = lower(get_inventory_folder_path(cl, pair.second.id));
+            if (fpath == lower(rel_path)) {
+                return &pair.second;
+            }
+        }
+    }
+
+    std::string root_rel_path = "/" + q;
     for (auto const& pair : cl->inventory_folders) {
         std::string fpath = lower(get_inventory_folder_path(cl, pair.second.id));
-        if (fpath == q_lower || fpath == "/" + q_lower) {
+        if (fpath == lower(root_rel_path)) {
             return &pair.second;
         }
     }
+
     for (auto const& pair : cl->inventory_folders) {
         if (lower(pair.second.name) == q_lower) {
             return &pair.second;
         }
     }
-    for (auto const& pair : cl->inventory_folders) {
-        std::string fpath = lower(get_inventory_folder_path(cl, pair.second.id));
-        if (fpath.find(q_lower) != std::string::npos || lower(pair.second.name).find(q_lower) != std::string::npos) {
-            return &pair.second;
-        }
-    }
+
     return nullptr;
 }
 
@@ -1047,12 +1073,6 @@ static const InventoryItem* find_inventory_item(const Client* cl, const std::str
     }
     for (size_t i = 0; i < cl->inventory_items.size(); i++) {
         if (lower(cl->inventory_items[i].name) == q) {
-            return &cl->inventory_items[i];
-        }
-    }
-    for (size_t i = 0; i < cl->inventory_items.size(); i++) {
-        std::string path = lower(get_inventory_item_path(cl, cl->inventory_items[i]));
-        if (path.find(q) != std::string::npos || lower(cl->inventory_items[i].name).find(q) != std::string::npos) {
             return &cl->inventory_items[i];
         }
     }

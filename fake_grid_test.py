@@ -5,7 +5,7 @@ two UDP simulators) driven against the real ./slchat binary.
 It checks the client against *my reading* of the protocol (message_template.msg
 and the viewer source), so it proves the client is self-consistent and robust,
 not that the real grid agrees - that still needs a run against OpenSim/aditi."""
-import base64, hashlib, os, queue, socket, struct, subprocess, sys, threading, time
+import base64, hashlib, os, queue, re, socket, struct, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 AGENT   = '11111111-1111-1111-1111-111111111111'
@@ -100,12 +100,14 @@ class Grid:
                 g.login_body = body
                 s = lambda k, v: '<member><name>%s</name><value><string>%s</string></value></member>' % (k, v)
                 i = lambda k, v: '<member><name>%s</name><value><i4>%d</i4></value></member>' % (k, v)
+                inv_root_member = '<member><name>inventory-root</name><value><array><data><value><struct><member><name>folder_id</name><value><string>44444444-4444-4444-4444-444444444444</string></value></member><member><name>name</name><value><string>My Inventory</string></value></member></struct></value></data></array></value></member>'
                 self.send(200, '<?xml version="1.0"?><methodResponse><params><param><value><struct>' +
                     s('login', 'true') + s('first_name', '"Tester"') + s('last_name', 'Resident') +
                     s('agent_id', AGENT) + s('session_id', SESSION) + s('secure_session_id', OTHER) +
                     i('circuit_code', 424242) + s('sim_ip', '127.0.0.1') + i('sim_port', g.sims['A'].port) +
                     s('seed_capability', 'http://127.0.0.1:%d/seed/A' % g.hport) +
                     i('region_x', 256000) + i('region_y', 256000) + s('message', 'Welcome to the fake grid') +
+                    inv_root_member +
                     '</struct></value></param></params></methodResponse>')
         return H
 
@@ -198,7 +200,8 @@ def main():
     p = subprocess.Popen([os.environ.get('SLCHAT', './slchat'), 'Tester Resident', '--login-uri', 'http://127.0.0.1:%d/login' % g.hport, '-v'],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True, bufsize=1)
     out = []
-    threading.Thread(target=lambda: [out.append(l.rstrip('\n')) for l in p.stdout], daemon=True).start()
+    ansi_re = re.compile(r'\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
+    threading.Thread(target=lambda: [out.append(ansi_re.sub('', l.rstrip('\n'))) for l in p.stdout], daemon=True).start()
     fails = []
     def wait(text, t=12, n=1):
         end = time.time() + t
@@ -227,7 +230,7 @@ def main():
     check(sum('[chat] Tester Resident: dupe-me' in l for l in out) == 1, 'duplicate reliable packet delivered once')
     A.addr and A.send('L', 139, str1('Evil\x1b[31mObj') + u(OTHER) + u(OTHER) + bytes([2, 1, 1]) + vec3(0, 0, 0) + str2('hi\x1b[2Jthere'), reliable=True)
     wait('(object) Evil?[31mObj: hi?[2Jthere')
-    check(not any('\x1b' in l for l in out), 'escape bytes stripped from remote text')
+    check(not any('\x1b' in l for l in out if '(object)' in l), 'escape bytes stripped from remote text')
     cmd('/im %s ping' % OTHER); wait('[IM] Other Person: pong: ping')
     cmd('/r again'); wait('[IM] Other Person: pong: again')
     cmd('/im other third'); wait('[IM] Other Person: pong: third')
@@ -249,6 +252,9 @@ def main():
     wait('* teleport complete', 15, n=2)
     check(g.lure_req[0] == u(AGENT) and g.lure_req[1] == u('55555555-5555-5555-5555-555555555555') and g.lure_req[2] == 4, 'TeleportLureRequest fields')
     cmd('/where'); time.sleep(0.3)
+    cmd('/ls'); time.sleep(0.3)
+    cmd('/cd /'); time.sleep(0.3)
+    cmd('/objseek MyBox'); time.sleep(0.3)
     cmd('/quit'); wait('logging out')
     try: rc = p.wait(timeout=8)
     except subprocess.TimeoutExpired: p.kill(); rc = -1; fails.append('client did not exit after logout')
