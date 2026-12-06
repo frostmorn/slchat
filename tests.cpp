@@ -112,6 +112,35 @@ int main()
     CHECK(test_friends[1].name == "Bob");
     CHECK(test_friends[2].name == "Charlie");
 
+    /* MSG_TeleportFinish buffer parsing */
+    Buf tp_buf;
+    Uuid tp_agent; uuid_parse("11111111-1111-1111-1111-111111111111", &tp_agent);
+    put_uuid(tp_buf, tp_agent);
+    put_u32(tp_buf, 123);
+    put_u32(tp_buf, 0x0100007fu);
+    put_u16(tp_buf, 13005);
+    put_u64(tp_buf, 0x1000000020000000ULL);
+    put_u8(tp_buf, 13);
+    put_u32(tp_buf, 0);
+
+    Rd tpr; rd_init(&tpr, &tp_buf[0], tp_buf.size());
+    Uuid r_agent = rd_uuid(&tpr);
+    uint32_t r_loc = rd_u32(&tpr);
+    uint32_t r_ip = rd_u32(&tpr);
+    uint16_t r_port = rd_u16(&tpr);
+    uint64_t r_handle = rd_u64(&tpr);
+    uint8_t r_access = rd_u8(&tpr);
+    uint32_t r_flags = rd_u32(&tpr);
+
+    CHECK(uuid_eq(r_agent, tp_agent));
+    CHECK(r_loc == 123);
+    CHECK(r_ip == 0x0100007fu);
+    CHECK(r_port == 13005);
+    CHECK(r_handle == 0x1000000020000000ULL);
+    CHECK(r_access == 13);
+    CHECK(r_flags == 0);
+    CHECK(!tpr.err);
+
     printf(fails ? "%d FAILED\n" : "all tests passed\n", fails);
     return fails ? 1 : 0;
 }

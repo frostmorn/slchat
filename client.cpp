@@ -1484,6 +1484,39 @@ static void handle_message(Client* cl, Circuit* c, uint32_t key, Rd* r)
     case MSG_TeleportStart:
         say_line("* teleport started");
         break;
+    case MSG_TeleportFinish: {
+        rd_uuid(r);                                     /* AgentID */
+        rd_u32(r);                                      /* LocationID */
+        uint32_t sim_ip = rd_u32(r);                    /* SimIP */
+        uint16_t sim_port = rd_u16(r);                  /* SimPort */
+        rd_u64(r);                                      /* RegionHandle */
+        rd_u8(r);                                       /* SimAccess */
+        rd_u32(r);                                      /* TeleportFlags */
+        if (r->err) {
+            say_line("* malformed TeleportFinish message");
+            tp_reset(cl);
+            break;
+        }
+        struct sockaddr_in peer;
+        memset(&peer, 0, sizeof peer);
+        peer.sin_family = AF_INET;
+        peer.sin_port   = htons(sim_port);
+        memcpy(&peer.sin_addr, &sim_ip, 4);
+
+        circuit_close(&cl->nxt);
+        if (!circuit_init(&cl->nxt, &peer)) { say_line("* socket() failed"); tp_reset(cl); break; }
+        cl->nxt.seed_cap = "";
+        cl->nxt.verbose = cl->verbose;
+
+        http_cancel(cl, &cl->seed);
+        cl->eq_url.clear();
+        http_cancel(cl, &cl->eq);
+
+        cl->tp = TP_ARRIVING;
+        cl->tp_deadline = now_s() + 30;
+        send_handshake(cl, &cl->nxt);
+        say_line("* teleport: connecting to new region...");
+        break; }
     case MSG_TeleportProgress: {
         rd_uuid(r); rd_u32(r);
         std::string m = rd_str1(r);
