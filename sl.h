@@ -293,6 +293,11 @@ struct RegionAvatar {
     double last_seen;
     bool is_new;        // Indicates if notification is sent about appearance
 };
+struct CrowdCluster {
+    float pos[3];
+    int count;
+    std::vector<std::string> member_names;
+};
 struct FriendCompare {
     bool operator()(const Friend& a, const Friend& b) const {
         if (a.online != b.online) return a.online > b.online;
@@ -384,6 +389,8 @@ struct Client {
     std::vector<Known> known;
     std::vector<Friend> friends;
     std::vector<RegionAvatar> region_avatars;
+    std::vector<CrowdCluster> crowds;
+    size_t      current_crowd_index;
     std::vector<Landmark> landmarks;
     std::map<std::string, InventoryFolder> inventory_folders;
     std::vector<InventoryItem> inventory_items;

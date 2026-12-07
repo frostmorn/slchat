@@ -2159,6 +2159,8 @@ static void print_help()
     say_line("/tpto <who>       teleport to avatar in region");
     say_line("/tprequest <who>  send teleport request to avatar");
     say_line("/tpcrowd          teleport to largest avatar density cluster");
+    say_line("/tpcrowdnext      teleport to next avatar density cluster");
+    say_line("/lscrowds         list all found crowd clusters and members");
     say_line("/accept           accept the last teleport offer");
     say_line("/home             teleport home");
     say_line("/who              people seen so far");
@@ -2406,38 +2408,129 @@ static void cmd_tprequest(Client* cl, const std::string& arg) {
     send_im(cl, target_id, "Teleport request");
     say_line("* sent teleport request to %s", uuid_str(target_id).c_str());
 }
+static void compute_crowds(Client* cl) {
+    cl->crowds.clear();
+    if (cl->region_avatars.empty()) return;
+
+    float radius = 10.0f;          // 10m radius circle
+    float min_separation = 25.0f;  // Minimum separation distance between distinct crowd centers
+
+    for (size_t i = 0; i < cl->region_avatars.size(); i++) {
+        float cx = cl->region_avatars[i].pos[0];
+        float cy = cl->region_avatars[i].pos[1];
+
+        int count = 0;
+        float sum_x = 0.0f;
+        float sum_y = 0.0f;
+        float sum_z = 0.0f;
+        std::vector<std::string> members;
+
+        for (size_t j = 0; j < cl->region_avatars.size(); j++) {
+            float dx = cl->region_avatars[j].pos[0] - cx;
+            float dy = cl->region_avatars[j].pos[1] - cy;
+            if (dx*dx + dy*dy <= radius*radius) {
+                count++;
+                sum_x += cl->region_avatars[j].pos[0];
+                sum_y += cl->region_avatars[j].pos[1];
+                sum_z += cl->region_avatars[j].pos[2];
+                members.push_back(cl->region_avatars[j].name);
+            }
+        }
+
+        if (count > 0) {
+            CrowdCluster cc;
+            cc.pos[0] = sum_x / count;
+            cc.pos[1] = sum_y / count;
+            cc.pos[2] = sum_z / count;
+            cc.count = count;
+            cc.member_names = members;
+            cl->crowds.push_back(cc);
+        }
+    }
+
+    struct CompareCrowd {
+        bool operator()(const CrowdCluster& a, const CrowdCluster& b) const {
+            if (a.count != b.count) return a.count > b.count;
+            return false;
+        }
+    };
+    std::sort(cl->crowds.begin(), cl->crowds.end(), CompareCrowd());
+
+    // Deduplicate close centroids ensuring distinct crowd groups
+    std::vector<CrowdCluster> unique_crowds;
+    for (size_t i = 0; i < cl->crowds.size(); i++) {
+        bool duplicate = false;
+        for (size_t j = 0; j < unique_crowds.size(); j++) {
+            float dx = cl->crowds[i].pos[0] - unique_crowds[j].pos[0];
+            float dy = cl->crowds[i].pos[1] - unique_crowds[j].pos[1];
+            if (dx*dx + dy*dy <= min_separation * min_separation) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            unique_crowds.push_back(cl->crowds[i]);
+        }
+    }
+    cl->crowds = unique_crowds;
+    cl->current_crowd_index = 0;
+}
+
+static void cmd_lscrowds(Client* cl, const std::string& arg) {
+    if (cl->region_avatars.empty()) {
+        say_line("* no avatars tracked in region yet");
+        return;
+    }
+    compute_crowds(cl);
+    if (cl->crowds.empty()) {
+        say_line("* no crowd clusters found in region");
+        return;
+    }
+    say_line("* found %zu crowd cluster(s) in region '%s':", cl->crowds.size(), clean(cl->cur.sim_name).c_str());
+    for (size_t i = 0; i < cl->crowds.size(); i++) {
+        const CrowdCluster& cc = cl->crowds[i];
+        say_line("  [%zu] center <%.1f, %.1f, %.1f> (%d avatars):",
+                 i + 1, cc.pos[0], cc.pos[1], cc.pos[2], cc.count);
+        for (size_t m = 0; m < cc.member_names.size(); m++) {
+            say_line("    - %s", clean(cc.member_names[m]).c_str());
+        }
+    }
+}
+
 static void cmd_tpcrowd(Client* cl, const std::string& arg) {
     if (cl->region_avatars.empty()) {
         say_line("* no avatars tracked in region yet");
         return;
     }
-    float best_cx = 128.0f, best_cy = 128.0f, best_cz = 30.0f;
-    int max_avatars = -1;
-    float radius = 8.0f;
-    for (float cx = 0.0f; cx <= 256.0f; cx += 1.0f) {
-        for (float cy = 0.0f; cy <= 256.0f; cy += 1.0f) {
-            int count = 0;
-            float sum_z = 0.0f;
-            for (size_t i = 0; i < cl->region_avatars.size(); i++) {
-                float dx = cl->region_avatars[i].pos[0] - cx;
-                float dy = cl->region_avatars[i].pos[1] - cy;
-                if (dx*dx + dy*dy <= radius*radius) {
-                    count++;
-                    sum_z += cl->region_avatars[i].pos[2];
-                }
-            }
-            if (count > max_avatars) {
-                max_avatars = count;
-                best_cx = cx;
-                best_cy = cy;
-                best_cz = (count > 0) ? (sum_z / count) : 30.0f;
-            }
-        }
+    compute_crowds(cl);
+    if (cl->crowds.empty()) {
+        say_line("* no crowd clusters found in region");
+        return;
     }
-    say_line("* densest crowd in region '%s' at <%.1f, %.1f, %.1f> (%d avatars in 16m circle)",
-             clean(cl->cur.sim_name).c_str(), best_cx, best_cy, best_cz, max_avatars);
-    float crowd_pos[3] = {best_cx, best_cy, best_cz};
-    start_teleport(cl, cl->cur.sim_name, crowd_pos);
+    cl->current_crowd_index = 0;
+    const CrowdCluster& cc = cl->crowds[0];
+    say_line("* densest crowd (1/%zu) in region '%s' at <%.1f, %.1f, %.1f> (%d avatars)",
+             cl->crowds.size(), clean(cl->cur.sim_name).c_str(), cc.pos[0], cc.pos[1], cc.pos[2], cc.count);
+    start_teleport(cl, cl->cur.sim_name, cc.pos);
+}
+
+static void cmd_tpcrowdnext(Client* cl, const std::string& arg) {
+    if (cl->region_avatars.empty()) {
+        say_line("* no avatars tracked in region yet");
+        return;
+    }
+    if (cl->crowds.empty()) {
+        compute_crowds(cl);
+    }
+    if (cl->crowds.empty()) {
+        say_line("* no crowd clusters found in region");
+        return;
+    }
+    cl->current_crowd_index = (cl->current_crowd_index + 1) % cl->crowds.size();
+    const CrowdCluster& cc = cl->crowds[cl->current_crowd_index];
+    say_line("* next crowd (%zu/%zu) in region '%s' at <%.1f, %.1f, %.1f> (%d avatars)",
+             cl->current_crowd_index + 1, cl->crowds.size(), clean(cl->cur.sim_name).c_str(), cc.pos[0], cc.pos[1], cc.pos[2], cc.count);
+    start_teleport(cl, cl->cur.sim_name, cc.pos);
 }
 static void cmd_accept(Client* cl, const std::string& arg) {
     if (!cl->have_lure) { say_line("* no pending teleport offer"); return; }
@@ -2791,6 +2884,8 @@ static const CommandDef G_COMMANDS[] = {
     { "/tpto",       "/tpto <who>",        cmd_tpto,       complete_friend },
     { "/tprequest",  "/tprequest <who>",   cmd_tprequest,  complete_friend },
     { "/tpcrowd",    "/tpcrowd",           cmd_tpcrowd,    nullptr },
+    { "/tpcrowdnext", "/tpcrowdnext",      cmd_tpcrowdnext, nullptr },
+    { "/lscrowds",   "/lscrowds",          cmd_lscrowds,   nullptr },
     { "/accept",     "/accept",            cmd_accept,     nullptr },
     { "/home",       "/home",              cmd_home,       nullptr },
     { "/who",        "/who",               cmd_who,        nullptr },
