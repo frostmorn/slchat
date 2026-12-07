@@ -34,6 +34,9 @@ double now_s()
 
 void (*g_output_cb)(const std::string& line) = NULL;
 
+static Client* g_capturing_client = nullptr;
+static std::vector<std::string>* g_captured_lines = nullptr;
+
 static void say_line(const char* fmt, ...)
 {
     char buf[4096];
@@ -42,6 +45,10 @@ static void say_line(const char* fmt, ...)
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     std::string s(buf);
+    if (g_captured_lines) {
+        g_captured_lines->push_back(s);
+        return;
+    }
     if (g_output_cb) {
         g_output_cb(s);
     } else {
@@ -2928,17 +2935,65 @@ void client_command(Client* cl, const std::string& raw)
     if (line.empty()) return;
     if (line[0] != '/') { send_chat(cl, line, CHAT_NORMAL); return; }
 
+    bool chat_output = false;
+    if (line.size() >= 2 && line[0] == '/' && line[1] == '/') {
+        chat_output = true;
+        line = line.substr(1);
+    }
+
     std::string cmd, arg;
     split_word(line, &cmd, &arg);
     cmd = lower(cmd);
 
+    std::vector<std::string> captured;
+    if (chat_output) {
+        g_capturing_client = cl;
+        g_captured_lines = &captured;
+    }
+
+    bool found = false;
     for (size_t i = 0; i < sizeof(G_COMMANDS) / sizeof(G_COMMANDS[0]); i++) {
         if (cmd == G_COMMANDS[i].name) {
+            found = true;
             G_COMMANDS[i].handler(cl, arg);
-            return;
+            break;
         }
     }
-    say_line("* unknown command %s (try /help)", cmd.c_str());
+    if (!found) {
+        say_line("* unknown command %s (try /help)", cmd.c_str());
+    }
+
+    if (chat_output) {
+        g_capturing_client = nullptr;
+        g_captured_lines = nullptr;
+
+        std::string current_chunk;
+        for (size_t i = 0; i < captured.size(); i++) {
+            std::string line_str = captured[i];
+            while (line_str.size() > 1024) {
+                std::string part = line_str.substr(0, 1024);
+                line_str = line_str.substr(1024);
+                if (!current_chunk.empty()) {
+                    send_chat(cl, current_chunk, CHAT_NORMAL);
+                    current_chunk.clear();
+                }
+                send_chat(cl, part, CHAT_NORMAL);
+            }
+            if (current_chunk.empty()) {
+                current_chunk = line_str;
+            } else {
+                if (current_chunk.size() + 1 + line_str.size() <= 1024) {
+                    current_chunk += "\n" + line_str;
+                } else {
+                    send_chat(cl, current_chunk, CHAT_NORMAL);
+                    current_chunk = line_str;
+                }
+            }
+        }
+        if (!current_chunk.empty()) {
+            send_chat(cl, current_chunk, CHAT_NORMAL);
+        }
+    }
 }
 
 std::vector<std::string> client_complete(Client* cl, const std::string& line, size_t cursor)
