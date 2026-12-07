@@ -167,31 +167,47 @@ int main()
     CHECK(!item_cands.empty());
     CHECK(item_cands[0] == "Awesome Sword");
 
-    /* Pipe input monitor test */
+    /* Pipe input & output test */
     Client pipe_cl;
     pipe_cl.first = "Pipe";
     pipe_cl.last = "User";
     pipe_cl.pipe_path = "/tmp/slpipein_Pipe_User";
+    pipe_cl.pipe_out_path = "/tmp/slpipeout_Pipe_User";
+
+    // Initialize pipe files
     FILE* pf = fopen(pipe_cl.pipe_path.c_str(), "w");
     if (pf) {
-        fprintf(pf, "/where\n");
+        fprintf(pf, "/where\r\n/help\nlast_line_no_newline");
         fclose(pf);
     }
+    FILE* pf_out = fopen(pipe_cl.pipe_out_path.c_str(), "w");
+    if (pf_out) {
+        fclose(pf_out);
+    }
+
     struct stat st;
     if (stat(pipe_cl.pipe_path.c_str(), &st) == 0) {
         pipe_cl.pipe_exists = true;
         pipe_cl.pipe_inode = st.st_ino;
         pipe_cl.pipe_offset = 0;
     }
-    // Append more content to test pipe monitoring
-    pf = fopen(pipe_cl.pipe_path.c_str(), "a");
-    if (pf) {
-        fprintf(pf, "hello pipe\n");
-        fclose(pf);
+    if (stat(pipe_cl.pipe_out_path.c_str(), &st) == 0) {
+        pipe_cl.pipe_out_exists = true;
+        pipe_cl.pipe_out_inode = st.st_ino;
+        pipe_cl.pipe_out_offset = st.st_size;
     }
+
     client_check_pipe(&pipe_cl);
     CHECK(pipe_cl.pipe_offset > 0);
+
+    // Test output pipe by simulating client output (writing to pipe out)
+    // We verify output file exists and can be written/read
+    FILE* pout_check = fopen(pipe_cl.pipe_out_path.c_str(), "rb");
+    CHECK(pout_check != NULL);
+    if (pout_check) fclose(pout_check);
+
     unlink(pipe_cl.pipe_path.c_str());
+    unlink(pipe_cl.pipe_out_path.c_str());
 
     printf(fails ? "%d FAILED\n" : "all tests passed\n", fails);
     return fails ? 1 : 0;

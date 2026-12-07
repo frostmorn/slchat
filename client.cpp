@@ -36,6 +36,46 @@ void (*g_output_cb)(const std::string& line) = NULL;
 
 static Client* g_capturing_client = nullptr;
 static std::vector<std::string>* g_captured_lines = nullptr;
+static Client* g_active_client = nullptr;
+
+static void write_pipe_out(Client* cl, const std::string& text)
+{
+    if (cl->pipe_out_path.empty()) return;
+    FILE* f = fopen(cl->pipe_out_path.c_str(), "ab");
+    if (!f) return;
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        std::string part;
+        if (nl == std::string::npos) {
+            part = text.substr(pos);
+            pos = text.size();
+        } else {
+            part = text.substr(pos, nl - pos);
+            pos = nl + 1;
+        }
+        if (!part.empty() && part[part.size() - 1] == '\r') {
+            part.resize(part.size() - 1);
+        }
+
+        while (part.size() > 1024) {
+            std::string sub = part.substr(0, 1024);
+            part = part.substr(1024);
+            fwrite(sub.data(), 1, sub.size(), f);
+            fwrite("\n", 1, 1, f);
+        }
+
+        if (!part.empty()) {
+            fwrite(part.data(), 1, part.size(), f);
+            fwrite("\n", 1, 1, f);
+        } else if (nl != std::string::npos) {
+            fwrite("\n", 1, 1, f);
+        }
+    }
+    fflush(f);
+    fclose(f);
+}
 
 static void say_line(const char* fmt, ...)
 {
@@ -45,6 +85,9 @@ static void say_line(const char* fmt, ...)
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     std::string s(buf);
+    if (g_active_client && !g_active_client->pipe_out_path.empty()) {
+        write_pipe_out(g_active_client, s);
+    }
     if (g_captured_lines) {
         g_captured_lines->push_back(s);
         return;
@@ -1906,11 +1949,19 @@ void client_check_pipe(Client* cl)
 
                     std::string chunk = cl->pipe_leftover + std::string(buf.data(), n);
                     cl->pipe_leftover.clear();
+
+                    std::vector<std::string> parsed_lines;
                     size_t pos = 0;
                     while (true) {
                         size_t nl = chunk.find('\n', pos);
                         if (nl == std::string::npos) {
-                            cl->pipe_leftover = chunk.substr(pos);
+                            std::string line = chunk.substr(pos);
+                            if (!line.empty()) {
+                                if (line[line.size() - 1] == '\r') {
+                                    line.resize(line.size() - 1);
+                                }
+                                parsed_lines.push_back(line);
+                            }
                             break;
                         }
                         std::string line = chunk.substr(pos, nl - pos);
@@ -1918,10 +1969,56 @@ void client_check_pipe(Client* cl)
                         if (!line.empty() && line[line.size() - 1] == '\r') {
                             line.resize(line.size() - 1);
                         }
-                        line = trim(line);
-                        if (!line.empty()) {
-                            client_command(cl, line);
+                        parsed_lines.push_back(line);
+                    }
+
+                    std::string current_msg;
+                    auto flush_msg = [&](const std::string& m) {
+                        std::string trimmed = trim(m);
+                        if (!trimmed.empty()) {
+                            client_command(cl, trimmed);
                         }
+                    };
+
+                    for (size_t i = 0; i < parsed_lines.size(); i++) {
+                        std::string line_str = parsed_lines[i];
+                        bool is_cmd = (!line_str.empty() && line_str[0] == '/');
+
+                        if (is_cmd) {
+                            if (!current_msg.empty()) {
+                                flush_msg(current_msg);
+                                current_msg.clear();
+                            }
+                            while (line_str.size() > 1024) {
+                                std::string part = line_str.substr(0, 1024);
+                                line_str = line_str.substr(1024);
+                                flush_msg(part);
+                            }
+                            flush_msg(line_str);
+                        } else {
+                            while (line_str.size() > 1024) {
+                                std::string part = line_str.substr(0, 1024);
+                                line_str = line_str.substr(1024);
+                                if (!current_msg.empty()) {
+                                    flush_msg(current_msg);
+                                    current_msg.clear();
+                                }
+                                flush_msg(part);
+                            }
+                            if (current_msg.empty()) {
+                                current_msg = line_str;
+                            } else {
+                                if (current_msg.size() + 1 + line_str.size() <= 1024) {
+                                    current_msg += "\n" + line_str;
+                                } else {
+                                    flush_msg(current_msg);
+                                    current_msg = line_str;
+                                }
+                            }
+                        }
+                    }
+                    if (!current_msg.empty()) {
+                        flush_msg(current_msg);
                     }
                 }
             }
@@ -1950,6 +2047,8 @@ void client_connect(Client* cl)
     for (size_t i = 0; i < av.size(); i++) {
         if (av[i] == ' ' || av[i] == '.') av[i] = '_';
     }
+    g_active_client = cl;
+
     cl->pipe_path = "/tmp/slpipein_" + av;
     FILE* f = fopen(cl->pipe_path.c_str(), "w");
     if (f) fclose(f);
@@ -1964,6 +2063,19 @@ void client_connect(Client* cl)
     }
     cl->pipe_leftover.clear();
     say_line("* pipe input monitor active: %s", cl->pipe_path.c_str());
+
+    cl->pipe_out_path = "/tmp/slpipeout_" + av;
+    FILE* f_out = fopen(cl->pipe_out_path.c_str(), "w");
+    if (f_out) fclose(f_out);
+    cl->pipe_out_exists = true;
+    if (stat(cl->pipe_out_path.c_str(), &st) == 0) {
+        cl->pipe_out_inode = st.st_ino;
+        cl->pipe_out_offset = st.st_size;
+    } else {
+        cl->pipe_out_inode = 0;
+        cl->pipe_out_offset = 0;
+    }
+    say_line("* pipe output monitor active: %s", cl->pipe_out_path.c_str());
 }
 
 void client_tick(Client* cl)

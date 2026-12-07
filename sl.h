@@ -403,6 +403,12 @@ struct Client {
     off_t       pipe_offset;
     std::string pipe_leftover;
 
+    /* pipe output monitor */
+    std::string pipe_out_path;
+    bool        pipe_out_exists;
+    ino_t       pipe_out_inode;
+    off_t       pipe_out_offset;
+
     int         verbose;
     bool        logging_out;
     double      logout_deadline;
