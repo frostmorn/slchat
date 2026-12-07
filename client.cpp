@@ -1554,8 +1554,9 @@ static void on_coarse_location(Client* cl, Rd* r)
         uint8_t z = rd_u8(r);
         locs.push_back({x, y, z});
     }
-    int you_idx = rd_u16(r);
-    rd_u16(r); // Prey
+    int you_idx = (int)(int16_t)rd_u16(r);
+    int prey_idx = (int)(int16_t)rd_u16(r);
+    (void)prey_idx;
     int agent_count = rd_u8(r);
 
     std::vector<Uuid> current;
