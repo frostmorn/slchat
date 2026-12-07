@@ -830,6 +830,7 @@ static void on_friends(Client* cl, long status, const std::string& resp)
         }
         if (list && list->t == Val::ARR) {
             size_t added = 0;
+            size_t updated = 0;
             for (size_t i = 0; i < list->vals.size(); i++) {
                 Uuid id;
                 std::string name;
@@ -838,8 +839,14 @@ static void on_friends(Client* cl, long status, const std::string& resp)
                     bool found = false;
                     for (size_t j = 0; j < cl->friends.size(); j++) {
                         if (uuid_eq(cl->friends[j].id, id)) {
-                            cl->friends[j].online = online;
-                            if (!name.empty() && name != uuid_str(id)) cl->friends[j].name = name;
+                            if (cl->friends[j].online != online) {
+                                cl->friends[j].online = online;
+                                updated++;
+                            }
+                            if (!name.empty() && name != uuid_str(id) && cl->friends[j].name != name) {
+                                cl->friends[j].name = name;
+                                updated++;
+                            }
                             found = true;
                             break;
                         }
@@ -851,9 +858,9 @@ static void on_friends(Client* cl, long status, const std::string& resp)
                     }
                 }
             }
-            if (added > 0) {
+            if (added > 0 || updated > 0) {
                 save_friends(cl);
-                say_line("* loaded %zu new friends from capability", added);
+                if (added > 0) say_line("* loaded %zu new friends from capability", added);
             }
         }
     }
@@ -1504,7 +1511,7 @@ static void on_im(Client* cl, Rd* r)
     std::string msg  = rd_str2(r);
     if (r->err) return;
 
-    region_avatar_update(cl, from, name, p);
+    known_add(cl, from, name);
 
     switch (dialog) {
     case IM_NOTHING_SPECIAL:
@@ -1743,22 +1750,38 @@ static void handle_message(Client* cl, Circuit* c, uint32_t key, Rd* r)
     case MSG_OnlineNotification: {
         Uuid id = rd_uuid(r);
         if (!r->err) {
+            std::string fname = uuid_str(id);
+            bool found = false;
             for (size_t i = 0; i < cl->friends.size(); i++) {
                 if (uuid_eq(cl->friends[i].id, id)) {
                     cl->friends[i].online = true;
+                    fname = cl->friends[i].name;
+                    found = true;
                     break;
                 }
+            }
+            if (found) {
+                save_friends(cl);
+                say_line("* %s came online", clean(fname).c_str());
             }
         }
         break; }
     case MSG_OfflineNotification: {
         Uuid id = rd_uuid(r);
         if (!r->err) {
+            std::string fname = uuid_str(id);
+            bool found = false;
             for (size_t i = 0; i < cl->friends.size(); i++) {
                 if (uuid_eq(cl->friends[i].id, id)) {
                     cl->friends[i].online = false;
+                    fname = cl->friends[i].name;
+                    found = true;
                     break;
                 }
+            }
+            if (found) {
+                save_friends(cl);
+                say_line("* %s went offline", clean(fname).c_str());
             }
         }
         break; }
