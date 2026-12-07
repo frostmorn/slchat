@@ -11,6 +11,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <arpa/inet.h>
 #include <algorithm>
 #include <math.h>
@@ -2029,9 +2031,20 @@ static std::string parse_tp_args(std::string a, float pos[3])
     return name;
 }
 
+static std::string get_config_path(const std::string& filename) {
+    const char* home = getenv("HOME");
+    std::string dir = home ? std::string(home) + "/.slchat" : ".slchat";
+    struct stat st;
+    if (stat(dir.c_str(), &st) != 0) {
+        mkdir(dir.c_str(), 0755);
+    }
+    return dir + "/" + filename;
+}
+
 static void save_friends(Client* cl)
 {
-    FILE* f = fopen("slchat_friends.txt", "w");
+    std::string path = get_config_path("slchat_friends.txt");
+    FILE* f = fopen(path.c_str(), "w");
     if (!f) return;
     for (size_t i = 0; i < cl->friends.size(); i++) {
         fprintf(f, "%s %d %s\n", uuid_str(cl->friends[i].id).c_str(), cl->friends[i].online ? 1 : 0, cl->friends[i].name.c_str());
@@ -2041,7 +2054,8 @@ static void save_friends(Client* cl)
 
 static void load_friends(Client* cl)
 {
-    FILE* f = fopen("slchat_friends.txt", "r");
+    std::string path = get_config_path("slchat_friends.txt");
+    FILE* f = fopen(path.c_str(), "r");
     if (!f) {
         VLOG(cl, "slchat_friends.txt not found");
         return;
@@ -2085,7 +2099,8 @@ static void load_friends(Client* cl)
 
 static void save_landmarks(Client* cl)
 {
-    FILE* f = fopen("slchat_landmarks.txt", "w");
+    std::string path = get_config_path("slchat_landmarks.txt");
+    FILE* f = fopen(path.c_str(), "w");
     if (!f) return;
     for (size_t i = 0; i < cl->landmarks.size(); i++) {
         fprintf(f, "%s | %s\n", cl->landmarks[i].name.c_str(), cl->landmarks[i].location.c_str());
@@ -2095,7 +2110,8 @@ static void save_landmarks(Client* cl)
 
 static void load_landmarks(Client* cl)
 {
-    FILE* f = fopen("slchat_landmarks.txt", "r");
+    std::string path = get_config_path("slchat_landmarks.txt");
+    FILE* f = fopen(path.c_str(), "r");
     if (!f) {
         VLOG(cl, "slchat_landmarks.txt not found");
         return;
