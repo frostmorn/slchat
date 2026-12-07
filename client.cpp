@@ -2217,6 +2217,525 @@ static const char* asset_type_name(int type)
     return "unknown";
 }
 
+static void cmd_say(Client* cl, const std::string& arg) { if (!arg.empty()) send_chat(cl, arg, CHAT_NORMAL); }
+static void cmd_shout(Client* cl, const std::string& arg) { if (!arg.empty()) send_chat(cl, arg, CHAT_SHOUT); }
+static void cmd_whisper(Client* cl, const std::string& arg) { if (!arg.empty()) send_chat(cl, arg, CHAT_WHISPER); }
+static void cmd_im(Client* cl, const std::string& arg) {
+    Uuid to;
+    std::string text = arg;
+    if (!resolve_target(cl, &text, &to)) return;
+    if (text.empty()) { say_line("* usage: /im <who> <text>"); return; }
+    send_im(cl, to, text);
+    say_line("[IM to %s] %s", uuid_str(to).c_str(), clean(text).c_str());
+}
+static void cmd_r(Client* cl, const std::string& arg) {
+    if (!cl->have_last_im) { say_line("* nobody to reply to yet"); return; }
+    if (arg.empty()) { say_line("* usage: /r <text>"); return; }
+    send_im(cl, cl->last_im_from, arg);
+    say_line("[IM to %s] %s", uuid_str(cl->last_im_from).c_str(), clean(arg).c_str());
+}
+static void cmd_tp(Client* cl, const std::string& arg) {
+    float pos[3];
+    std::string name;
+    std::string lookup_arg = trim(arg);
+    bool matched_landmark = false;
+    if (!lookup_arg.empty()) {
+        const Landmark* lm = find_landmark(cl, lookup_arg);
+        if (lm) {
+            Uuid lm_asset;
+            if (uuid_parse(lm->location.c_str(), &lm_asset) && !uuid_is_zero(lm_asset)) {
+                start_landmark_teleport(cl, lm_asset, lm->name);
+                return;
+            }
+            name = parse_tp_args(lm->location, pos);
+            matched_landmark = true;
+            say_line("* teleporting to landmark '%s' (%s)...", lm->name.c_str(), lm->location.c_str());
+        }
+    }
+    if (!matched_landmark) {
+        name = parse_tp_args(arg, pos);
+    }
+    if (name.empty()) { say_line("* usage: /tp Region [x y z] or /tp <landmark_name>"); return; }
+    start_teleport(cl, name, pos);
+}
+static void cmd_lmark_list(Client* cl, const std::string& arg) {
+    if (cl->landmarks.empty()) {
+        say_line("* no saved landmarks (use /lmark add <name> [Region/x/y/z])");
+    } else {
+        say_line("* saved landmarks (%zu):", cl->landmarks.size());
+        for (size_t i = 0; i < cl->landmarks.size(); i++) {
+            say_line("  %s -> %s", cl->landmarks[i].name.c_str(), cl->landmarks[i].location.c_str());
+        }
+    }
+}
+
+static void cmd_lmark_add(Client* cl, const std::string& arg) {
+    if (arg.empty()) {
+        say_line("* usage: /lmark add <name> [Region/x/y/z]");
+        return;
+    }
+    std::string lm_name, lm_loc;
+    size_t first_space = arg.find(' ');
+    if (first_space == std::string::npos) {
+        lm_name = arg;
+        char loc_buf[256];
+        snprintf(loc_buf, sizeof loc_buf, "%s/%.0f/%.0f/%.0f", cl->cur.sim_name.c_str(), cl->pos[0], cl->pos[1], cl->pos[2]);
+        lm_loc = loc_buf;
+    } else {
+        lm_name = arg.substr(0, first_space);
+        lm_loc = trim(arg.substr(first_space + 1));
+    }
+    bool updated = false;
+    for (size_t i = 0; i < cl->landmarks.size(); i++) {
+        if (lower(cl->landmarks[i].name) == lower(lm_name)) {
+            cl->landmarks[i].name = lm_name;
+            cl->landmarks[i].location = lm_loc;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        cl->landmarks.push_back({lm_name, lm_loc});
+    }
+    save_landmarks(cl);
+    say_line("* landmark saved: %s -> %s", lm_name.c_str(), lm_loc.c_str());
+}
+
+static void cmd_lmark_remove(Client* cl, const std::string& arg) {
+    if (arg.empty()) {
+        say_line("* usage: /lmark remove <name>");
+        return;
+    }
+    const Landmark* lm = find_landmark(cl, arg);
+    bool removed = false;
+    if (lm) {
+        for (auto it = cl->landmarks.begin(); it != cl->landmarks.end(); ) {
+            if (it->name == lm->name) {
+                say_line("* removed landmark: %s", it->name.c_str());
+                it = cl->landmarks.erase(it);
+                removed = true;
+                break;
+            } else {
+                it++;
+            }
+        }
+    }
+    if (removed) save_landmarks(cl);
+    else say_line("* landmark not found: %s", arg.c_str());
+}
+
+static void cmd_lmark_info(Client* cl, const std::string& arg) {
+    if (arg.empty()) {
+        say_line("* usage: /lmark info <name>");
+        return;
+    }
+    const Landmark* lm = find_landmark(cl, arg);
+    if (lm) {
+        say_line("Landmark: %s", lm->name.c_str());
+        say_line("  Location: %s", lm->location.c_str());
+        if (!uuid_is_zero(lm->asset_id)) {
+            say_line("  Asset ID: %s", uuid_str(lm->asset_id).c_str());
+        }
+        if (!uuid_is_zero(lm->region_id)) {
+            say_line("  Region ID: %s", uuid_str(lm->region_id).c_str());
+        }
+        say_line("  Local Pos: %.1f, %.1f, %.1f", lm->pos[0], lm->pos[1], lm->pos[2]);
+    } else {
+        say_line("* landmark not found: %s", arg.c_str());
+    }
+}
+
+static void cmd_lmark_fetch(Client* cl, const std::string& arg) {
+    if (cl->inventory_url.empty()) {
+        say_line("* no inventory fetch capability available yet");
+    } else {
+        inventory_fetch(cl, cl->inventory_url);
+        say_line("* fetching landmarks from inventory capability...");
+    }
+}
+
+struct SubCommandDef {
+    const char* name;
+    const char* usage;
+    void (*handler)(Client* cl, const std::string& arg);
+};
+
+static const SubCommandDef G_LMARK_SUBCOMMANDS[] = {
+    { "list",   "/lmark list", cmd_lmark_list },
+    { "add",    "/lmark add <name> [Region/x/y/z]", cmd_lmark_add },
+    { "remove", "/lmark remove <name>", cmd_lmark_remove },
+    { "del",    "/lmark remove <name>", cmd_lmark_remove },
+    { "info",   "/lmark info <name>", cmd_lmark_info },
+    { "fetch",  "/lmark fetch", cmd_lmark_fetch },
+};
+
+static void cmd_lmark(Client* cl, const std::string& arg) {
+    std::string subcmd, subarg;
+    split_word(arg, &subcmd, &subarg);
+    subcmd = lower(subcmd);
+    if (subcmd.empty()) {
+        cmd_lmark_list(cl, subarg);
+        return;
+    }
+    for (size_t i = 0; i < sizeof(G_LMARK_SUBCOMMANDS) / sizeof(G_LMARK_SUBCOMMANDS[0]); i++) {
+        if (subcmd == G_LMARK_SUBCOMMANDS[i].name) {
+            G_LMARK_SUBCOMMANDS[i].handler(cl, subarg);
+            return;
+        }
+    }
+    say_line("* usage: /lmark [list|add|remove|fetch] ...");
+}
+static void cmd_tpto(Client* cl, const std::string& arg) {
+    Uuid target_id;
+    std::string target_arg = arg;
+    if (!resolve_target(cl, &target_arg, &target_id)) return;
+    float target_pos[3] = {128, 128, 30};
+    for (size_t i = 0; i < cl->region_avatars.size(); i++) {
+        if (uuid_eq(cl->region_avatars[i].id, target_id)) {
+            memcpy(target_pos, cl->region_avatars[i].pos, sizeof target_pos);
+            break;
+        }
+    }
+    start_teleport(cl, cl->cur.sim_name, target_pos);
+    say_line("* teleporting to avatar at <%.0f, %.0f, %.0f>...", target_pos[0], target_pos[1], target_pos[2]);
+}
+static void cmd_tprequest(Client* cl, const std::string& arg) {
+    Uuid target_id;
+    std::string target_arg = arg;
+    if (!resolve_target(cl, &target_arg, &target_id)) return;
+    send_im(cl, target_id, "Teleport request");
+    say_line("* sent teleport request to %s", uuid_str(target_id).c_str());
+}
+static void cmd_tpcrowd(Client* cl, const std::string& arg) {
+    if (cl->region_avatars.empty()) {
+        say_line("* no avatars tracked in region yet");
+        return;
+    }
+    float best_cx = 128.0f, best_cy = 128.0f, best_cz = 30.0f;
+    int max_avatars = -1;
+    float radius = 8.0f;
+    for (float cx = 0.0f; cx <= 256.0f; cx += 1.0f) {
+        for (float cy = 0.0f; cy <= 256.0f; cy += 1.0f) {
+            int count = 0;
+            float sum_z = 0.0f;
+            for (size_t i = 0; i < cl->region_avatars.size(); i++) {
+                float dx = cl->region_avatars[i].pos[0] - cx;
+                float dy = cl->region_avatars[i].pos[1] - cy;
+                if (dx*dx + dy*dy <= radius*radius) {
+                    count++;
+                    sum_z += cl->region_avatars[i].pos[2];
+                }
+            }
+            if (count > max_avatars) {
+                max_avatars = count;
+                best_cx = cx;
+                best_cy = cy;
+                best_cz = (count > 0) ? (sum_z / count) : 30.0f;
+            }
+        }
+    }
+    say_line("* densest crowd in region '%s' at <%.1f, %.1f, %.1f> (%d avatars in 16m circle)",
+             clean(cl->cur.sim_name).c_str(), best_cx, best_cy, best_cz, max_avatars);
+    float crowd_pos[3] = {best_cx, best_cy, best_cz};
+    start_teleport(cl, cl->cur.sim_name, crowd_pos);
+}
+static void cmd_accept(Client* cl, const std::string& arg) {
+    if (!cl->have_lure) { say_line("* no pending teleport offer"); return; }
+    if (cl->tp != TP_IDLE) { say_line("* a teleport is already in progress"); return; }
+    Buf b;
+    put_uuid(b, cl->agent_id); put_uuid(b, cl->session_id);
+    put_uuid(b, cl->last_lure);
+    put_u32(b, TELEPORT_VIA_LURE);
+    send_msg(&cl->cur, MSG_TeleportLureRequest, b, true);
+    cl->have_lure = false;
+    cl->tp = TP_REQUESTED;
+    cl->tp_deadline = now_s() + 60;
+    say_line("* accepting teleport offer...");
+}
+static void cmd_home(Client* cl, const std::string& arg) {
+    if (cl->tp != TP_IDLE) { say_line("* a teleport is already in progress"); return; }
+    Buf b;
+    agent_block(cl, b);
+    put_uuid(b, uuid_zero());
+    send_msg(&cl->cur, MSG_TeleportLandmarkRequest, b, true);
+    cl->tp = TP_REQUESTED;
+    cl->tp_deadline = now_s() + 60;
+    say_line("* teleporting home...");
+}
+static void cmd_who(Client* cl, const std::string& arg) {
+    if (cl->known.empty()) say_line("* nobody seen yet");
+    for (size_t i = 0; i < cl->known.size(); i++)
+        say_line("  %s  %s", uuid_str(cl->known[i].id).c_str(), clean(cl->known[i].name).c_str());
+}
+static void cmd_nearby(Client* cl, const std::string& arg) {
+    float max_dist = 30.0f;
+    if (!arg.empty()) {
+        max_dist = (float)atof(arg.c_str());
+    }
+    if (cl->region_avatars.empty()) {
+        say_line("* no avatars tracked in region yet");
+        return;
+    }
+    std::vector<RegionAvatar> list = cl->region_avatars;
+    NearbyCompare nc;
+    memcpy(nc.agent_pos, cl->pos, sizeof nc.agent_pos);
+    std::sort(list.begin(), list.end(), nc);
+
+    size_t shown = 0;
+    say_line("* nearby avatars (limit: %.0fm, 0=all):", max_dist);
+    for (size_t i = 0; i < list.size(); i++) {
+        float dist = avatar_distance(cl->pos, list[i].pos);
+        if (max_dist > 0.0f && dist > max_dist) continue;
+        say_line("  %.1fm  %s <%s> at <%.0f, %.0f, %.0f>",
+                 dist, clean(list[i].name).c_str(), uuid_str(list[i].id).c_str(),
+                 list[i].pos[0], list[i].pos[1], list[i].pos[2]);
+        shown++;
+    }
+    if (shown == 0) {
+        say_line("* no avatars found within %.0fm", max_dist);
+    }
+}
+static void cmd_friend_add(Client* cl, const std::string& arg) {
+    if (arg.empty()) { say_line("* usage: /friend add <name or uuid>"); return; }
+    Uuid id = uuid_zero();
+    std::string name = arg;
+    std::string resolve_arg = arg;
+    if (!uuid_parse(arg.c_str(), &id)) {
+        if (!resolve_target(cl, &resolve_arg, &id)) {
+            // keep zero uuid if not known, but store name
+        } else {
+            for (size_t i = 0; i < cl->known.size(); i++) {
+                if (uuid_eq(cl->known[i].id, id)) {
+                    name = cl->known[i].name;
+                    break;
+                }
+            }
+        }
+    }
+    bool found = false;
+    for (size_t i = 0; i < cl->friends.size(); i++) {
+        if ((!uuid_is_zero(id) && uuid_eq(cl->friends[i].id, id)) || lower(cl->friends[i].name) == lower(name)) {
+            cl->friends[i].online = true;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        cl->friends.push_back({id, name, true});
+        known_add(cl, id, name);
+    }
+    save_friends(cl);
+    say_line("* added friend: %s", name.c_str());
+}
+
+static void cmd_friend_remove(Client* cl, const std::string& arg) {
+    if (arg.empty()) { say_line("* usage: /friend remove <name or uuid>"); return; }
+    Uuid id;
+    std::string remove_arg = arg;
+    bool has_id = uuid_parse(arg.c_str(), &id);
+    if (!has_id) resolve_target(cl, &remove_arg, &id);
+    bool removed = false;
+    for (auto it = cl->friends.begin(); it != cl->friends.end(); ) {
+        if ((has_id && uuid_eq(it->id, id)) || lower(it->name) == lower(remove_arg)) {
+            say_line("* removed friend: %s", it->name.c_str());
+            it = cl->friends.erase(it);
+            removed = true;
+        } else {
+            it++;
+        }
+    }
+    if (removed) save_friends(cl);
+    else say_line("* friend not found: %s", remove_arg.c_str());
+}
+
+static void cmd_friend_list(Client* cl, const std::string& arg) {
+    if (cl->friends.empty()) say_line("* no friends in friend list (use /friend add <name>)");
+    else {
+        std::sort(cl->friends.begin(), cl->friends.end(), FriendCompare());
+        say_line("* friends (%zu):", cl->friends.size());
+        for (size_t i = 0; i < cl->friends.size(); i++)
+            say_line("  [%s] %s <%s>", cl->friends[i].online ? "online" : "offline",
+                     clean(cl->friends[i].name).c_str(),
+                     uuid_str(cl->friends[i].id).c_str());
+    }
+}
+
+static const SubCommandDef G_FRIEND_SUBCOMMANDS[] = {
+    { "add",    "/friend add <who>", cmd_friend_add },
+    { "remove", "/friend remove <who>", cmd_friend_remove },
+    { "del",    "/friend remove <who>", cmd_friend_remove },
+    { "list",   "/friend list", cmd_friend_list },
+};
+
+static void cmd_friendlist(Client* cl, const std::string& arg) {
+    std::string subcmd, subarg;
+    split_word(arg, &subcmd, &subarg);
+    subcmd = lower(subcmd);
+    if (subcmd.empty()) {
+        cmd_friend_list(cl, subarg);
+        return;
+    }
+    for (size_t i = 0; i < sizeof(G_FRIEND_SUBCOMMANDS) / sizeof(G_FRIEND_SUBCOMMANDS[0]); i++) {
+        if (subcmd == G_FRIEND_SUBCOMMANDS[i].name) {
+            G_FRIEND_SUBCOMMANDS[i].handler(cl, subarg);
+            return;
+        }
+    }
+    cmd_friend_list(cl, arg);
+}
+static void cmd_ls(Client* cl, const std::string& arg) {
+    std::string path_arg = arg;
+    if (path_arg.empty()) {
+        path_arg = cl->current_inv_path;
+    }
+    const InventoryFolder* folder = find_folder_by_path(cl, path_arg);
+    if (!folder) {
+        say_line("* inventory folder not found: %s", arg.c_str());
+        return;
+    }
+    std::string fpath = get_inventory_folder_path(cl, folder->id);
+    say_line("* contents of %s:", fpath.c_str());
+
+    size_t count = 0;
+    for (auto const& pair : cl->inventory_folders) {
+        if (uuid_eq(pair.second.parent_id, folder->id)) {
+            say_line("  [dir]  %s/", pair.second.name.c_str());
+            count++;
+        }
+    }
+    for (size_t i = 0; i < cl->inventory_items.size(); i++) {
+        const auto& item = cl->inventory_items[i];
+        if (uuid_eq(item.folder_id, folder->id)) {
+            say_line("  [item] %s (type: %s (%d), id: %s)",
+                     clean(item.name).c_str(), asset_type_name(item.type), item.type, uuid_str(item.id).c_str());
+            count++;
+        }
+    }
+    if (count == 0) {
+        say_line("  (empty)");
+    }
+}
+static void cmd_cd(Client* cl, const std::string& arg) {
+    std::string path_arg = trim(arg);
+    if (path_arg.empty()) {
+        path_arg = "/";
+    }
+    const InventoryFolder* folder = find_folder_by_path(cl, path_arg);
+    if (!folder) {
+        say_line("* inventory folder not found: %s", arg.c_str());
+        return;
+    }
+    cl->current_inv_path = get_inventory_folder_path(cl, folder->id);
+    say_line("* current inventory path: %s", cl->current_inv_path.c_str());
+}
+static void cmd_objseek(Client* cl, const std::string& arg) {
+    if (arg.empty()) {
+        say_line("* usage: /objseek <object_name or path>");
+        return;
+    }
+    std::string query = lower(arg);
+    size_t found_count = 0;
+    for (size_t i = 0; i < cl->inventory_items.size(); i++) {
+        const auto& item = cl->inventory_items[i];
+        std::string path = lower(get_inventory_item_path(cl, item));
+        if (path.find(query) != std::string::npos || lower(item.name).find(query) != std::string::npos) {
+            say_line("  %s -> path: %s (type: %s (%d), id: %s)",
+                     clean(item.name).c_str(), get_inventory_item_path(cl, item).c_str(), asset_type_name(item.type), item.type, uuid_str(item.id).c_str());
+            found_count++;
+            if (found_count >= 20) {
+                say_line("* (showing first 20 matches)");
+                break;
+            }
+        }
+    }
+    if (found_count == 0) {
+        say_line("* no inventory items matching '%s'", arg.c_str());
+    }
+}
+static void cmd_attach(Client* cl, const std::string& arg) {
+    if (arg.empty()) {
+        say_line("* usage: /attach <object_name or path>");
+        return;
+    }
+    const InventoryItem* target = find_inventory_item(cl, arg);
+    if (!target) {
+        say_line("* inventory item not found: %s", arg.c_str());
+        return;
+    }
+    Buf b;
+    put_uuid(b, cl->agent_id);
+    put_uuid(b, cl->session_id);
+    put_uuid(b, target->id);
+    put_uuid(b, cl->agent_id);
+    put_u8(b, 0);
+    put_u32(b, 0);
+    put_u32(b, 0);
+    put_u32(b, 0);
+    put_u32(b, 0);
+    send_msg(&cl->cur, MSG_RezSingleAttachmentFromInv, b, true);
+    say_line("* attaching '%s' (%s) at path: %s...", target->name.c_str(), uuid_str(target->id).c_str(), get_inventory_item_path(cl, *target).c_str());
+}
+static void cmd_detach(Client* cl, const std::string& arg) {
+    if (arg.empty()) {
+        say_line("* usage: /detach <object_name or path>");
+        return;
+    }
+    const InventoryItem* target = find_inventory_item(cl, arg);
+    if (!target) {
+        say_line("* inventory item not found for detach: %s", arg.c_str());
+        return;
+    }
+    Buf b;
+    put_uuid(b, cl->agent_id);
+    put_uuid(b, target->id);
+    send_msg(&cl->cur, MSG_DetachAttachmentIntoInv, b, true);
+    say_line("* detaching '%s' (%s) at path: %s...", target->name.c_str(), uuid_str(target->id).c_str(), get_inventory_item_path(cl, *target).c_str());
+}
+static void cmd_where(Client* cl, const std::string& arg) {
+    say_line("* %s <%.0f, %.0f, %.0f>", clean(cl->cur.sim_name).c_str(), cl->pos[0], cl->pos[1], cl->pos[2]);
+}
+static void cmd_quit(Client* cl, const std::string& arg) { client_logout(cl); }
+static void cmd_help(Client* cl, const std::string& arg) { print_help(); }
+
+struct CommandDef {
+    const char* name;
+    const char* usage;
+    void (*handler)(Client* cl, const std::string& arg);
+};
+
+static const CommandDef G_COMMANDS[] = {
+    { "/say",        "/say <text>", cmd_say },
+    { "/s",          "/say <text>", cmd_say },
+    { "/shout",      "/shout <text>", cmd_shout },
+    { "/whisper",    "/whisper <text>", cmd_whisper },
+    { "/im",         "/im <who> <text>", cmd_im },
+    { "/r",          "/r <text>", cmd_r },
+    { "/tp",         "/tp Region [x y z] or /tp <landmark>", cmd_tp },
+    { "/lmark",      "/lmark [list|add|remove|info|fetch]", cmd_lmark },
+    { "/landmarks",  "/lmark [list|add|remove|info|fetch]", cmd_lmark },
+    { "/tpto",       "/tpto <who>", cmd_tpto },
+    { "/tprequest",  "/tprequest <who>", cmd_tprequest },
+    { "/tpcrowd",    "/tpcrowd", cmd_tpcrowd },
+    { "/accept",     "/accept", cmd_accept },
+    { "/home",       "/home", cmd_home },
+    { "/who",        "/who", cmd_who },
+    { "/nearby",     "/nearby [dist]", cmd_nearby },
+    { "/friendlist", "/friendlist [add|remove] <who>", cmd_friendlist },
+    { "/friends",    "/friendlist [add|remove] <who>", cmd_friendlist },
+    { "/friend",     "/friendlist [add|remove] <who>", cmd_friendlist },
+    { "/ls",         "/ls [path]", cmd_ls },
+    { "/lsinv",      "/ls [path]", cmd_ls },
+    { "/cd",         "/cd [path]", cmd_cd },
+    { "/objseek",    "/objseek <name>", cmd_objseek },
+    { "/attach",     "/attach <name>", cmd_attach },
+    { "/detach",     "/detach <name>", cmd_detach },
+    { "/where",      "/where", cmd_where },
+    { "/quit",       "/quit", cmd_quit },
+    { "/exit",       "/quit", cmd_quit },
+    { "/help",       "/help", cmd_help },
+    { "/?",          "/help", cmd_help }
+};
+
 void client_command(Client* cl, const std::string& raw)
 {
     std::string line = trim(raw);
@@ -2227,433 +2746,11 @@ void client_command(Client* cl, const std::string& raw)
     split_word(line, &cmd, &arg);
     cmd = lower(cmd);
 
-    if (cmd == "/say" || cmd == "/s")  { if (!arg.empty()) send_chat(cl, arg, CHAT_NORMAL); }
-    else if (cmd == "/shout")          { if (!arg.empty()) send_chat(cl, arg, CHAT_SHOUT); }
-    else if (cmd == "/whisper")        { if (!arg.empty()) send_chat(cl, arg, CHAT_WHISPER); }
-    else if (cmd == "/im") {
-        Uuid to;
-        if (!resolve_target(cl, &arg, &to)) return;
-        if (arg.empty()) { say_line("* usage: /im <who> <text>"); return; }
-        send_im(cl, to, arg);
-        say_line("[IM to %s] %s", uuid_str(to).c_str(), clean(arg).c_str());
-    }
-    else if (cmd == "/r") {
-        if (!cl->have_last_im) { say_line("* nobody to reply to yet"); return; }
-        if (arg.empty()) { say_line("* usage: /r <text>"); return; }
-        send_im(cl, cl->last_im_from, arg);
-        say_line("[IM to %s] %s", uuid_str(cl->last_im_from).c_str(), clean(arg).c_str());
-    }
-    else if (cmd == "/tp") {
-        float pos[3];
-        std::string name;
-        std::string lookup_arg = trim(arg);
-        bool matched_landmark = false;
-        if (!lookup_arg.empty()) {
-            const Landmark* lm = find_landmark(cl, lookup_arg);
-            if (lm) {
-                Uuid lm_asset;                      /* inventory landmark: location is its asset id */
-                if (uuid_parse(lm->location.c_str(), &lm_asset) && !uuid_is_zero(lm_asset)) {
-                    start_landmark_teleport(cl, lm_asset, lm->name);
-                    return;
-                }
-                name = parse_tp_args(lm->location, pos);
-                matched_landmark = true;
-                say_line("* teleporting to landmark '%s' (%s)...", lm->name.c_str(), lm->location.c_str());
-            }
-        }
-        if (!matched_landmark) {
-            name = parse_tp_args(arg, pos);
-        }
-        if (name.empty()) { say_line("* usage: /tp Region [x y z] or /tp <landmark_name>"); return; }
-        start_teleport(cl, name, pos);
-    }
-    else if (cmd == "/lmark" || cmd == "/landmarks") {
-        std::string subcmd, subarg;
-        split_word(arg, &subcmd, &subarg);
-        subcmd = lower(subcmd);
-        if (subcmd.empty() || subcmd == "list") {
-            if (cl->landmarks.empty()) {
-                say_line("* no saved landmarks (use /lmark add <name> [Region/x/y/z])");
-            } else {
-                say_line("* saved landmarks (%zu):", cl->landmarks.size());
-                for (size_t i = 0; i < cl->landmarks.size(); i++) {
-                    say_line("  %s -> %s", cl->landmarks[i].name.c_str(), cl->landmarks[i].location.c_str());
-                }
-            }
-        }
-        else if (subcmd == "add") {
-            if (subarg.empty()) {
-                say_line("* usage: /lmark add <name> [Region/x/y/z]");
-                return;
-            }
-            std::string lm_name, lm_loc;
-            size_t first_space = subarg.find(' ');
-            if (first_space == std::string::npos) {
-                lm_name = subarg;
-                char loc_buf[256];
-                snprintf(loc_buf, sizeof loc_buf, "%s/%.0f/%.0f/%.0f", cl->cur.sim_name.c_str(), cl->pos[0], cl->pos[1], cl->pos[2]);
-                lm_loc = loc_buf;
-            } else {
-                lm_name = subarg.substr(0, first_space);
-                lm_loc = trim(subarg.substr(first_space + 1));
-            }
-            bool updated = false;
-            for (size_t i = 0; i < cl->landmarks.size(); i++) {
-                if (lower(cl->landmarks[i].name) == lower(lm_name)) {
-                    cl->landmarks[i].name = lm_name;
-                    cl->landmarks[i].location = lm_loc;
-                    updated = true;
-                    break;
-                }
-            }
-            if (!updated) {
-                cl->landmarks.push_back({lm_name, lm_loc});
-            }
-            save_landmarks(cl);
-            say_line("* landmark saved: %s -> %s", lm_name.c_str(), lm_loc.c_str());
-        }
-        else if (subcmd == "remove" || subcmd == "del") {
-            if (subarg.empty()) {
-                say_line("* usage: /lmark remove <name>");
-                return;
-            }
-            const Landmark* lm = find_landmark(cl, subarg);
-            bool removed = false;
-            if (lm) {
-                for (auto it = cl->landmarks.begin(); it != cl->landmarks.end(); ) {
-                    if (it->name == lm->name) {
-                        say_line("* removed landmark: %s", it->name.c_str());
-                        it = cl->landmarks.erase(it);
-                        removed = true;
-                        break;
-                    } else {
-                        it++;
-                    }
-                }
-            }
-            if (removed) save_landmarks(cl);
-            else say_line("* landmark not found: %s", subarg.c_str());
-        }
-        else if (subcmd == "info") {
-            if (subarg.empty()) {
-                say_line("* usage: /lmark info <name>");
-                return;
-            }
-            const Landmark* lm = find_landmark(cl, subarg);
-            if (lm) {
-                say_line("Landmark: %s", lm->name.c_str());
-                say_line("  Location: %s", lm->location.c_str());
-                if (!uuid_is_zero(lm->asset_id)) {
-                    say_line("  Asset ID: %s", uuid_str(lm->asset_id).c_str());
-                }
-                if (!uuid_is_zero(lm->region_id)) {
-                    say_line("  Region ID: %s", uuid_str(lm->region_id).c_str());
-                }
-                say_line("  Local Pos: %.1f, %.1f, %.1f", lm->pos[0], lm->pos[1], lm->pos[2]);
-            } else {
-                say_line("* landmark not found: %s", subarg.c_str());
-            }
-        }
-        else if (subcmd == "fetch") {
-            if (cl->inventory_url.empty()) {
-                say_line("* no inventory fetch capability available yet");
-            } else {
-                inventory_fetch(cl, cl->inventory_url);
-                say_line("* fetching landmarks from inventory capability...");
-            }
-        }
-        else {
-            say_line("* usage: /lmark [list|add|remove|fetch] ...");
-        }
-    }
-    else if (cmd == "/tpto") {
-        Uuid target_id;
-        if (!resolve_target(cl, &arg, &target_id)) return;
-        float target_pos[3] = {128, 128, 30};
-        for (size_t i = 0; i < cl->region_avatars.size(); i++) {
-            if (uuid_eq(cl->region_avatars[i].id, target_id)) {
-                memcpy(target_pos, cl->region_avatars[i].pos, sizeof target_pos);
-                break;
-            }
-        }
-        start_teleport(cl, cl->cur.sim_name, target_pos);
-        say_line("* teleporting to avatar at <%.0f, %.0f, %.0f>...", target_pos[0], target_pos[1], target_pos[2]);
-    }
-    else if (cmd == "/tprequest") {
-        Uuid target_id;
-        if (!resolve_target(cl, &arg, &target_id)) return;
-        send_im(cl, target_id, "Teleport request");
-        say_line("* sent teleport request to %s", uuid_str(target_id).c_str());
-    }
-    else if (cmd == "/tpcrowd") {
-        if (cl->region_avatars.empty()) {
-            say_line("* no avatars tracked in region yet");
+    for (size_t i = 0; i < sizeof(G_COMMANDS) / sizeof(G_COMMANDS[0]); i++) {
+        if (cmd == G_COMMANDS[i].name) {
+            G_COMMANDS[i].handler(cl, arg);
             return;
         }
-        float best_cx = 128.0f, best_cy = 128.0f, best_cz = 30.0f;
-        int max_avatars = -1;
-        float radius = 8.0f; // 16 meters diameter -> 8 meters radius
-
-        // Scan region grid with 1m shift (0 to 256)
-        for (float cx = 0.0f; cx <= 256.0f; cx += 1.0f) {
-            for (float cy = 0.0f; cy <= 256.0f; cy += 1.0f) {
-                int count = 0;
-                float sum_z = 0.0f;
-                for (size_t i = 0; i < cl->region_avatars.size(); i++) {
-                    float dx = cl->region_avatars[i].pos[0] - cx;
-                    float dy = cl->region_avatars[i].pos[1] - cy;
-                    if (dx*dx + dy*dy <= radius*radius) {
-                        count++;
-                        sum_z += cl->region_avatars[i].pos[2];
-                    }
-                }
-                if (count > max_avatars) {
-                    max_avatars = count;
-                    best_cx = cx;
-                    best_cy = cy;
-                    best_cz = (count > 0) ? (sum_z / count) : 30.0f;
-                }
-            }
-        }
-
-        say_line("* densest crowd in region '%s' at <%.1f, %.1f, %.1f> (%d avatars in 16m circle)",
-                 clean(cl->cur.sim_name).c_str(), best_cx, best_cy, best_cz, max_avatars);
-        float crowd_pos[3] = {best_cx, best_cy, best_cz};
-        start_teleport(cl, cl->cur.sim_name, crowd_pos);
     }
-    else if (cmd == "/accept") {
-        if (!cl->have_lure) { say_line("* no pending teleport offer"); return; }
-        if (cl->tp != TP_IDLE) { say_line("* a teleport is already in progress"); return; }
-        Buf b;
-        put_uuid(b, cl->agent_id); put_uuid(b, cl->session_id);
-        put_uuid(b, cl->last_lure);
-        put_u32(b, TELEPORT_VIA_LURE);
-        send_msg(&cl->cur, MSG_TeleportLureRequest, b, true);
-        cl->have_lure = false;
-        cl->tp = TP_REQUESTED;
-        cl->tp_deadline = now_s() + 60;
-        say_line("* accepting teleport offer...");
-    }
-    else if (cmd == "/home") {
-        if (cl->tp != TP_IDLE) { say_line("* a teleport is already in progress"); return; }
-        Buf b;
-        agent_block(cl, b);
-        put_uuid(b, uuid_zero());                       /* null landmark = home */
-        send_msg(&cl->cur, MSG_TeleportLandmarkRequest, b, true);
-        cl->tp = TP_REQUESTED;
-        cl->tp_deadline = now_s() + 60;
-        say_line("* teleporting home...");
-    }
-    else if (cmd == "/who") {
-        if (cl->known.empty()) say_line("* nobody seen yet");
-        for (size_t i = 0; i < cl->known.size(); i++)
-            say_line("  %s  %s", uuid_str(cl->known[i].id).c_str(), clean(cl->known[i].name).c_str());
-    }
-    else if (cmd == "/nearby") {
-        float max_dist = 30.0f;
-        if (!arg.empty()) {
-            max_dist = (float)atof(arg.c_str());
-        }
-        if (cl->region_avatars.empty()) {
-            say_line("* no avatars tracked in region yet");
-            return;
-        }
-        std::vector<RegionAvatar> list = cl->region_avatars;
-        NearbyCompare nc;
-        memcpy(nc.agent_pos, cl->pos, sizeof nc.agent_pos);
-        std::sort(list.begin(), list.end(), nc);
-
-        size_t shown = 0;
-        say_line("* nearby avatars (limit: %.0fm, 0=all):", max_dist);
-        for (size_t i = 0; i < list.size(); i++) {
-            float dist = avatar_distance(cl->pos, list[i].pos);
-            if (max_dist > 0.0f && dist > max_dist) continue;
-            say_line("  %.1fm  %s <%s> at <%.0f, %.0f, %.0f>",
-                     dist, clean(list[i].name).c_str(), uuid_str(list[i].id).c_str(),
-                     list[i].pos[0], list[i].pos[1], list[i].pos[2]);
-            shown++;
-        }
-        if (shown == 0) {
-            say_line("* no avatars found within %.0fm", max_dist);
-        }
-    }
-    else if (cmd == "/friendlist" || cmd == "/friends" || cmd == "/friend") {
-        std::string subcmd, subarg;
-        split_word(arg, &subcmd, &subarg);
-        subcmd = lower(subcmd);
-        if (subcmd == "add") {
-            if (subarg.empty()) { say_line("* usage: /friend add <name or uuid>"); return; }
-            Uuid id = uuid_zero();
-            std::string name = subarg;
-            if (!uuid_parse(subarg.c_str(), &id)) {
-                if (!resolve_target(cl, &subarg, &id)) {
-                    // keep zero uuid if not known, but store name
-                } else {
-                    for (size_t i = 0; i < cl->known.size(); i++) {
-                        if (uuid_eq(cl->known[i].id, id)) {
-                            name = cl->known[i].name;
-                            break;
-                        }
-                    }
-                }
-            }
-            bool found = false;
-            for (size_t i = 0; i < cl->friends.size(); i++) {
-                if ((!uuid_is_zero(id) && uuid_eq(cl->friends[i].id, id)) || lower(cl->friends[i].name) == lower(name)) {
-                    cl->friends[i].online = true;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                cl->friends.push_back({id, name, true});
-                known_add(cl, id, name);
-            }
-            save_friends(cl);
-            say_line("* added friend: %s", name.c_str());
-        }
-        else if (subcmd == "remove" || subcmd == "del") {
-            if (subarg.empty()) { say_line("* usage: /friend remove <name or uuid>"); return; }
-            Uuid id;
-            bool has_id = uuid_parse(subarg.c_str(), &id);
-            if (!has_id) resolve_target(cl, &subarg, &id);
-            bool removed = false;
-            for (auto it = cl->friends.begin(); it != cl->friends.end(); ) {
-                if ((has_id && uuid_eq(it->id, id)) || lower(it->name) == lower(subarg)) {
-                    say_line("* removed friend: %s", it->name.c_str());
-                    it = cl->friends.erase(it);
-                    removed = true;
-                } else {
-                    it++;
-                }
-            }
-            if (removed) save_friends(cl);
-            else say_line("* friend not found: %s", subarg.c_str());
-        }
-        else {
-            if (cl->friends.empty()) say_line("* no friends in friend list (use /friend add <name>)");
-            else {
-                std::sort(cl->friends.begin(), cl->friends.end(), FriendCompare());
-                say_line("* friends (%zu):", cl->friends.size());
-                for (size_t i = 0; i < cl->friends.size(); i++)
-                    say_line("  [%s] %s <%s>", cl->friends[i].online ? "online" : "offline",
-                             clean(cl->friends[i].name).c_str(),
-                             uuid_str(cl->friends[i].id).c_str());
-            }
-        }
-    }
-    else if (cmd == "/lsinv" || cmd == "/ls") {
-        std::string path_arg = arg;
-        if (path_arg.empty()) {
-            path_arg = cl->current_inv_path;
-        }
-        const InventoryFolder* folder = find_folder_by_path(cl, path_arg);
-        if (!folder) {
-            say_line("* inventory folder not found: %s", arg.c_str());
-            return;
-        }
-        std::string fpath = get_inventory_folder_path(cl, folder->id);
-        say_line("* contents of %s:", fpath.c_str());
-
-        size_t count = 0;
-        for (auto const& pair : cl->inventory_folders) {
-            if (uuid_eq(pair.second.parent_id, folder->id)) {
-                say_line("  [dir]  %s/", pair.second.name.c_str());
-                count++;
-            }
-        }
-        for (size_t i = 0; i < cl->inventory_items.size(); i++) {
-            const auto& item = cl->inventory_items[i];
-            if (uuid_eq(item.folder_id, folder->id)) {
-                say_line("  [item] %s (type: %s (%d), id: %s)",
-                         clean(item.name).c_str(), asset_type_name(item.type), item.type, uuid_str(item.id).c_str());
-                count++;
-            }
-        }
-        if (count == 0) {
-            say_line("  (empty)");
-        }
-    }
-    else if (cmd == "/cd") {
-        std::string path_arg = trim(arg);
-        if (path_arg.empty()) {
-            path_arg = "/";
-        }
-        const InventoryFolder* folder = find_folder_by_path(cl, path_arg);
-        if (!folder) {
-            say_line("* inventory folder not found: %s", arg.c_str());
-            return;
-        }
-        cl->current_inv_path = get_inventory_folder_path(cl, folder->id);
-        say_line("* current inventory path: %s", cl->current_inv_path.c_str());
-    }
-    else if (cmd == "/objseek") {
-        if (arg.empty()) {
-            say_line("* usage: /objseek <object_name or path>");
-            return;
-        }
-        std::string query = lower(arg);
-        size_t found_count = 0;
-        for (size_t i = 0; i < cl->inventory_items.size(); i++) {
-            const auto& item = cl->inventory_items[i];
-            std::string path = lower(get_inventory_item_path(cl, item));
-            if (path.find(query) != std::string::npos || lower(item.name).find(query) != std::string::npos) {
-                say_line("  %s -> path: %s (type: %s (%d), id: %s)",
-                         clean(item.name).c_str(), get_inventory_item_path(cl, item).c_str(), asset_type_name(item.type), item.type, uuid_str(item.id).c_str());
-                found_count++;
-                if (found_count >= 20) {
-                    say_line("* (showing first 20 matches)");
-                    break;
-                }
-            }
-        }
-        if (found_count == 0) {
-            say_line("* no inventory items matching '%s'", arg.c_str());
-        }
-    }
-    else if (cmd == "/attach") {
-        if (arg.empty()) {
-            say_line("* usage: /attach <object_name or path>");
-            return;
-        }
-        const InventoryItem* target = find_inventory_item(cl, arg);
-        if (!target) {
-            say_line("* inventory item not found: %s", arg.c_str());
-            return;
-        }
-        Buf b;
-        put_uuid(b, cl->agent_id);
-        put_uuid(b, cl->session_id);
-        put_uuid(b, target->id);
-        put_uuid(b, cl->agent_id);
-        put_u8(b, 0);
-        put_u32(b, 0);
-        put_u32(b, 0);
-        put_u32(b, 0);
-        put_u32(b, 0);
-        send_msg(&cl->cur, MSG_RezSingleAttachmentFromInv, b, true);
-        say_line("* attaching '%s' (%s) at path: %s...", target->name.c_str(), uuid_str(target->id).c_str(), get_inventory_item_path(cl, *target).c_str());
-    }
-    else if (cmd == "/detach") {
-        if (arg.empty()) {
-            say_line("* usage: /detach <object_name or path>");
-            return;
-        }
-        const InventoryItem* target = find_inventory_item(cl, arg);
-        if (!target) {
-            say_line("* inventory item not found for detach: %s", arg.c_str());
-            return;
-        }
-        Buf b;
-        put_uuid(b, cl->agent_id);
-        put_uuid(b, target->id);
-        send_msg(&cl->cur, MSG_DetachAttachmentIntoInv, b, true);
-        say_line("* detaching '%s' (%s) at path: %s...", target->name.c_str(), uuid_str(target->id).c_str(), get_inventory_item_path(cl, *target).c_str());
-    }
-    else if (cmd == "/where") {
-        say_line("* %s <%.0f, %.0f, %.0f>", clean(cl->cur.sim_name).c_str(), cl->pos[0], cl->pos[1], cl->pos[2]);
-    }
-    else if (cmd == "/quit" || cmd == "/exit") client_logout(cl);
-    else if (cmd == "/help" || cmd == "/?") print_help();
-    else say_line("* unknown command %s (try /help)", cmd.c_str());
+    say_line("* unknown command %s (try /help)", cmd.c_str());
 }
