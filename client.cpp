@@ -1387,7 +1387,7 @@ static void on_eq(Client* cl, CURLcode rc, long status, const std::string& resp)
         cl->eq_url.clear();
         return;
     }
-    if (status == 502 || status == 499 || rc == CURLE_OPERATION_TIMEDOUT) {   /* just idle */
+    if (status == 504 || status == 503 || status == 502 || status == 500 || status == 499 || rc == CURLE_OPERATION_TIMEDOUT) {   /* just idle */
         cl->eq_fails = 0;
         eq_poll(cl);
         return;
