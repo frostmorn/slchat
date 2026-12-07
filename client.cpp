@@ -134,6 +134,7 @@ static void region_avatar_update(Client* cl, const Uuid& id, const std::string& 
         if (pos) memcpy(ra.pos, pos, sizeof ra.pos);
         else { ra.pos[0] = 128; ra.pos[1] = 128; ra.pos[2] = 30; }
         ra.last_seen = now_s();
+        ra.is_new = true;
         cl->region_avatars.push_back(ra);
     }
     check_and_fetch_names(cl);
@@ -1553,12 +1554,11 @@ static void on_coarse_location(Client* cl, Rd* r)
         uint8_t z = rd_u8(r);
         locs.push_back({x, y, z});
     }
-    rd_u16(r); // You
+    int you_idx = rd_u16(r);
     rd_u16(r); // Prey
     int agent_count = rd_u8(r);
 
     std::vector<Uuid> current;
-    std::vector<Uuid> appear;
     std::vector<Loc> positions;
 
     for (int i = 0; i < agent_count && !r->err; i++) {
@@ -1573,6 +1573,12 @@ static void on_coarse_location(Client* cl, Rd* r)
     } 
  
     if (r->err) return;
+
+    if (you_idx >= 0 && you_idx < (int)locs.size()) {
+        cl->pos[0] = (float)locs[you_idx].x;
+        cl->pos[1] = (float)locs[you_idx].y;
+        cl->pos[2] = (float)locs[you_idx].z * 4.0f;
+    }
 
     // Remove avatars no longer present in this simulator snapshot.
     for (size_t i = 0; i < cl->region_avatars.size(); ) {
@@ -1596,16 +1602,16 @@ static void on_coarse_location(Client* cl, Rd* r)
     // Add new avatars and update existing positions.
     for (size_t i = 0; i < current.size(); i++) {
         Uuid id = current[i];
-        std::string name = uuid_str(id);
-
-        for (size_t j = 0; j < cl->region_avatars.size(); j++) {
-            if (uuid_eq(cl->region_avatars[j].id, id)) {
-                break;
+        if (!uuid_is_zero(cl->agent_id) && uuid_eq(id, cl->agent_id)) {
+            if (you_idx < 0 || you_idx >= (int)locs.size()) {
+                cl->pos[0] = (float)positions[i].x;
+                cl->pos[1] = (float)positions[i].y;
+                cl->pos[2] = (float)positions[i].z * 4.0f;
             }
-            else {
-              cl->region_avatars[j].is_new = true;
-            }
+            continue;
         }
+
+        std::string name = uuid_str(id);
 
         // Prefer a previously resolved name.
         for (size_t j = 0; j < cl->known.size(); j++) {
@@ -1621,7 +1627,7 @@ static void on_coarse_location(Client* cl, Rd* r)
             (float)positions[i].z * 4.0f
         };
 
-        region_avatar_update(cl, id, "", pos);
+        region_avatar_update(cl, id, name, pos);
     }
 
     // Resolve names for newly discovered avatars.
