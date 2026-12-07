@@ -302,6 +302,32 @@ struct FriendCompare {
 
 enum TpState { TP_IDLE, TP_MAPLOOKUP, TP_REQUESTED, TP_ARRIVING };
 
+enum AssetType {
+    AT_TEXTURE = 0,
+    AT_SOUND = 1,
+    AT_CALLINGCARD = 2,
+    AT_LANDMARK = 3,
+    AT_SCRIPT = 4,
+    AT_CLOTHING = 5,
+    AT_OBJECT = 6,
+    AT_NOTECARD = 7,
+    AT_CATEGORY = 8,
+    AT_LSL_TEXT = 10,
+    AT_LSL_BYTECODE = 11,
+    AT_TEXTURE_TGA = 12,
+    AT_BODYPART = 13,
+    AT_SOUND_WAV = 17,
+    AT_IMAGE_TGA = 18,
+    AT_IMAGE_JPEG = 19,
+    AT_ANIMATION = 20,
+    AT_GESTURE = 21,
+    AT_SIMSTATE = 22,
+    AT_LINK = 24,
+    AT_LINK_FOLDER = 25,
+    AT_SNAPSHOT = 49,
+    AT_WAV = 56
+};
+
 enum { HK_SEED = 1, HK_EQ = 2, HK_FRIENDS = 3, HK_NAMES = 4, HK_INVENTORY = 5 };
 
 struct HttpReq {

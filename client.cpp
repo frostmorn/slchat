@@ -2176,6 +2176,47 @@ static void print_help()
     say_line("/quit             log out");
 }
 
+struct AssetTypeMapping {
+    int type;
+    const char* name;
+};
+
+static const AssetTypeMapping G_ASSET_TYPES[] = {
+    {AT_TEXTURE, "texture"},
+    {AT_SOUND, "sound"},
+    {AT_CALLINGCARD, "callingcard"},
+    {AT_LANDMARK, "landmark"},
+    {AT_SCRIPT, "script"},
+    {AT_CLOTHING, "clothing"},
+    {AT_OBJECT, "object"},
+    {AT_NOTECARD, "notecard"},
+    {AT_CATEGORY, "category"},
+    {AT_LSL_TEXT, "lsltext"},
+    {AT_LSL_BYTECODE, "lslbytecode"},
+    {AT_TEXTURE_TGA, "texture_tga"},
+    {AT_BODYPART, "bodypart"},
+    {AT_SOUND_WAV, "sound_wav"},
+    {AT_IMAGE_TGA, "image_tga"},
+    {AT_IMAGE_JPEG, "image_jpeg"},
+    {AT_ANIMATION, "animation"},
+    {AT_GESTURE, "gesture"},
+    {AT_SIMSTATE, "simstate"},
+    {AT_LINK, "link"},
+    {AT_LINK_FOLDER, "link_folder"},
+    {AT_SNAPSHOT, "snapshot"},
+    {AT_WAV, "wav"}
+};
+
+static const char* asset_type_name(int type)
+{
+    for (size_t i = 0; i < sizeof(G_ASSET_TYPES) / sizeof(G_ASSET_TYPES[0]); i++) {
+        if (G_ASSET_TYPES[i].type == type) {
+            return G_ASSET_TYPES[i].name;
+        }
+    }
+    return "unknown";
+}
+
 void client_command(Client* cl, const std::string& raw)
 {
     std::string line = trim(raw);
@@ -2524,8 +2565,8 @@ void client_command(Client* cl, const std::string& raw)
         for (size_t i = 0; i < cl->inventory_items.size(); i++) {
             const auto& item = cl->inventory_items[i];
             if (uuid_eq(item.folder_id, folder->id)) {
-                say_line("  [item] %s (type: %d, id: %s)",
-                         clean(item.name).c_str(), item.type, uuid_str(item.id).c_str());
+                say_line("  [item] %s (type: %s (%d), id: %s)",
+                         clean(item.name).c_str(), asset_type_name(item.type), item.type, uuid_str(item.id).c_str());
                 count++;
             }
         }
@@ -2557,8 +2598,8 @@ void client_command(Client* cl, const std::string& raw)
             const auto& item = cl->inventory_items[i];
             std::string path = lower(get_inventory_item_path(cl, item));
             if (path.find(query) != std::string::npos || lower(item.name).find(query) != std::string::npos) {
-                say_line("  %s -> path: %s (type: %d, id: %s)",
-                         clean(item.name).c_str(), get_inventory_item_path(cl, item).c_str(), item.type, uuid_str(item.id).c_str());
+                say_line("  %s -> path: %s (type: %s (%d), id: %s)",
+                         clean(item.name).c_str(), get_inventory_item_path(cl, item).c_str(), asset_type_name(item.type), item.type, uuid_str(item.id).c_str());
                 found_count++;
                 if (found_count >= 20) {
                     say_line("* (showing first 20 matches)");
