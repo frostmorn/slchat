@@ -1873,6 +1873,63 @@ void client_recv(Client* cl, Circuit* c)
 /* connect / tick / logout                                             */
 /* ================================================================== */
 
+void client_check_pipe(Client* cl)
+{
+    if (cl->pipe_path.empty()) return;
+    struct stat st;
+    if (stat(cl->pipe_path.c_str(), &st) != 0) {
+        if (cl->pipe_exists) {
+            cl->pipe_exists = false;
+            cl->pipe_inode = 0;
+            cl->pipe_offset = 0;
+            cl->pipe_leftover.clear();
+        }
+        return;
+    }
+
+    if (!cl->pipe_exists || st.st_ino != cl->pipe_inode || st.st_size < cl->pipe_offset) {
+        cl->pipe_exists = true;
+        cl->pipe_inode = st.st_ino;
+        cl->pipe_offset = 0;
+        cl->pipe_leftover.clear();
+    }
+
+    if (st.st_size > cl->pipe_offset) {
+        FILE* f = fopen(cl->pipe_path.c_str(), "rb");
+        if (f) {
+            if (fseek(f, cl->pipe_offset, SEEK_SET) == 0) {
+                std::vector<char> buf(st.st_size - cl->pipe_offset + 1);
+                size_t n = fread(buf.data(), 1, st.st_size - cl->pipe_offset, f);
+                if (n > 0) {
+                    buf[n] = '\0';
+                    cl->pipe_offset = st.st_size;
+
+                    std::string chunk = cl->pipe_leftover + std::string(buf.data(), n);
+                    cl->pipe_leftover.clear();
+                    size_t pos = 0;
+                    while (true) {
+                        size_t nl = chunk.find('\n', pos);
+                        if (nl == std::string::npos) {
+                            cl->pipe_leftover = chunk.substr(pos);
+                            break;
+                        }
+                        std::string line = chunk.substr(pos, nl - pos);
+                        pos = nl + 1;
+                        if (!line.empty() && line[line.size() - 1] == '\r') {
+                            line.resize(line.size() - 1);
+                        }
+                        line = trim(line);
+                        if (!line.empty()) {
+                            client_command(cl, line);
+                        }
+                    }
+                }
+            }
+            fclose(f);
+        }
+    }
+}
+
 void client_connect(Client* cl)
 {
     struct sockaddr_in peer = cl->cur.peer;
@@ -1888,12 +1945,33 @@ void client_connect(Client* cl)
     cl->next_agent_update = now_s() + 0.5;
     send_handshake(cl, &cl->cur);
     seed_fetch(cl, seed);
+
+    std::string av = cl->first + "_" + cl->last;
+    for (size_t i = 0; i < av.size(); i++) {
+        if (av[i] == ' ' || av[i] == '.') av[i] = '_';
+    }
+    cl->pipe_path = "/tmp/slpipein_" + av;
+    FILE* f = fopen(cl->pipe_path.c_str(), "w");
+    if (f) fclose(f);
+    cl->pipe_exists = true;
+    struct stat st;
+    if (stat(cl->pipe_path.c_str(), &st) == 0) {
+        cl->pipe_inode = st.st_ino;
+        cl->pipe_offset = st.st_size;
+    } else {
+        cl->pipe_inode = 0;
+        cl->pipe_offset = 0;
+    }
+    cl->pipe_leftover.clear();
+    say_line("* pipe input monitor active: %s", cl->pipe_path.c_str());
 }
 
 void client_tick(Client* cl)
 {
     double t = now_s();
     http_pump(cl);
+
+    client_check_pipe(cl);
 
     if (cl->eq_retry_at > 0 && t >= cl->eq_retry_at) {
         cl->eq_retry_at = 0;

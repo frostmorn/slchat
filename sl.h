@@ -396,6 +396,13 @@ struct Client {
     std::vector<InventoryItem> inventory_items;
     std::string current_inv_path = "/";
 
+    /* pipe input monitor */
+    std::string pipe_path;
+    bool        pipe_exists;
+    ino_t       pipe_inode;
+    off_t       pipe_offset;
+    std::string pipe_leftover;
+
     int         verbose;
     bool        logging_out;
     double      logout_deadline;
@@ -414,6 +421,7 @@ bool   client_login(Client* cl, const std::string& uri, const std::string& user,
                     const std::string& mfa_hash, std::string* reason,
                     std::string* message, std::string* new_mfa_hash);
 void   client_connect(Client* cl);
+void   client_check_pipe(Client* cl);
 void   client_recv(Client* cl, Circuit* c);
 void   client_tick(Client* cl);
 void   client_command(Client* cl, const std::string& line);

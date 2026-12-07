@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <algorithm>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -164,6 +166,32 @@ int main()
     auto item_cands = client_complete(&test_cl, "/objseek Aw", 10);
     CHECK(!item_cands.empty());
     CHECK(item_cands[0] == "Awesome Sword");
+
+    /* Pipe input monitor test */
+    Client pipe_cl;
+    pipe_cl.first = "Pipe";
+    pipe_cl.last = "User";
+    pipe_cl.pipe_path = "/tmp/slpipein_Pipe_User";
+    FILE* pf = fopen(pipe_cl.pipe_path.c_str(), "w");
+    if (pf) {
+        fprintf(pf, "/where\n");
+        fclose(pf);
+    }
+    struct stat st;
+    if (stat(pipe_cl.pipe_path.c_str(), &st) == 0) {
+        pipe_cl.pipe_exists = true;
+        pipe_cl.pipe_inode = st.st_ino;
+        pipe_cl.pipe_offset = 0;
+    }
+    // Append more content to test pipe monitoring
+    pf = fopen(pipe_cl.pipe_path.c_str(), "a");
+    if (pf) {
+        fprintf(pf, "hello pipe\n");
+        fclose(pf);
+    }
+    client_check_pipe(&pipe_cl);
+    CHECK(pipe_cl.pipe_offset > 0);
+    unlink(pipe_cl.pipe_path.c_str());
 
     printf(fails ? "%d FAILED\n" : "all tests passed\n", fails);
     return fails ? 1 : 0;
