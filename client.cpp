@@ -2697,43 +2697,118 @@ static void cmd_where(Client* cl, const std::string& arg) {
 static void cmd_quit(Client* cl, const std::string& arg) { client_logout(cl); }
 static void cmd_help(Client* cl, const std::string& arg) { print_help(); }
 
+static bool match_prefix(const std::string& str, const std::string& prefix) {
+    if (str.size() < prefix.size()) return false;
+    if (str.compare(0, prefix.size(), prefix) == 0) return true;
+    if (lower(str).compare(0, prefix.size(), lower(prefix)) == 0) return true;
+    return false;
+}
+
+static std::vector<std::string> complete_none(Client* cl, const std::string& prefix) {
+    return {};
+}
+
+static std::vector<std::string> complete_landmark(Client* cl, const std::string& prefix) {
+    std::vector<std::string> candidates;
+    for (size_t i = 0; i < cl->landmarks.size(); i++) {
+        if (match_prefix(cl->landmarks[i].name, prefix)) candidates.push_back(cl->landmarks[i].name);
+        if (match_prefix(cl->landmarks[i].location, prefix)) candidates.push_back(cl->landmarks[i].location);
+    }
+    return candidates;
+}
+
+static std::vector<std::string> complete_friend(Client* cl, const std::string& prefix) {
+    std::vector<std::string> candidates;
+    for (size_t i = 0; i < cl->friends.size(); i++) {
+        if (match_prefix(cl->friends[i].name, prefix)) candidates.push_back(cl->friends[i].name);
+    }
+    for (size_t i = 0; i < cl->known.size(); i++) {
+        if (match_prefix(cl->known[i].name, prefix)) candidates.push_back(cl->known[i].name);
+    }
+    return candidates;
+}
+
+static std::vector<std::string> complete_inventory_item(Client* cl, const std::string& prefix) {
+    std::vector<std::string> candidates;
+    for (size_t i = 0; i < cl->inventory_items.size(); i++) {
+        if (match_prefix(cl->inventory_items[i].name, prefix)) candidates.push_back(cl->inventory_items[i].name);
+        std::string path = get_inventory_item_path(cl, cl->inventory_items[i]);
+        if (match_prefix(path, prefix)) candidates.push_back(path);
+    }
+    return candidates;
+}
+
+static std::vector<std::string> complete_folder(Client* cl, const std::string& prefix) {
+    std::vector<std::string> candidates;
+    for (auto const& pair : cl->inventory_folders) {
+        std::string fpath = get_inventory_folder_path(cl, pair.second.id);
+        if (match_prefix(fpath, prefix)) candidates.push_back(fpath);
+    }
+    return candidates;
+}
+
+static std::vector<std::string> complete_lmark(Client* cl, const std::string& prefix) {
+    static const char* subs[] = { "list", "add", "remove", "info", "fetch" };
+    std::vector<std::string> candidates;
+    for (size_t i = 0; i < sizeof(subs)/sizeof(subs[0]); i++) {
+        if (match_prefix(subs[i], prefix)) candidates.push_back(subs[i]);
+    }
+    auto lms = complete_landmark(cl, prefix);
+    candidates.insert(candidates.end(), lms.begin(), lms.end());
+    return candidates;
+}
+
+static std::vector<std::string> complete_friendlist(Client* cl, const std::string& prefix) {
+    static const char* subs[] = { "add", "remove" };
+    std::vector<std::string> candidates;
+    for (size_t i = 0; i < sizeof(subs)/sizeof(subs[0]); i++) {
+        if (match_prefix(subs[i], prefix)) candidates.push_back(subs[i]);
+    }
+    auto frs = complete_friend(cl, prefix);
+    candidates.insert(candidates.end(), frs.begin(), frs.end());
+    return candidates;
+}
+
+typedef std::vector<std::string> (*CompleteFn)(Client* cl, const std::string& arg_prefix);
+
 struct CommandDef {
     const char* name;
     const char* usage;
     void (*handler)(Client* cl, const std::string& arg);
+    CompleteFn complete;
 };
 
 static const CommandDef G_COMMANDS[] = {
-    { "/say",        "/say <text>", cmd_say },
-    { "/s",          "/say <text>", cmd_say },
-    { "/shout",      "/shout <text>", cmd_shout },
-    { "/whisper",    "/whisper <text>", cmd_whisper },
-    { "/im",         "/im <who> <text>", cmd_im },
-    { "/r",          "/r <text>", cmd_r },
-    { "/tp",         "/tp Region [x y z] or /tp <landmark>", cmd_tp },
-    { "/lmark",      "/lmark [list|add|remove|info|fetch]", cmd_lmark },
-    { "/landmarks",  "/lmark [list|add|remove|info|fetch]", cmd_lmark },
-    { "/tpto",       "/tpto <who>", cmd_tpto },
-    { "/tprequest",  "/tprequest <who>", cmd_tprequest },
-    { "/tpcrowd",    "/tpcrowd", cmd_tpcrowd },
-    { "/accept",     "/accept", cmd_accept },
-    { "/home",       "/home", cmd_home },
-    { "/who",        "/who", cmd_who },
-    { "/nearby",     "/nearby [dist]", cmd_nearby },
-    { "/friendlist", "/friendlist [add|remove] <who>", cmd_friendlist },
-    { "/friends",    "/friendlist [add|remove] <who>", cmd_friendlist },
-    { "/friend",     "/friendlist [add|remove] <who>", cmd_friendlist },
-    { "/ls",         "/ls [path]", cmd_ls },
-    { "/lsinv",      "/ls [path]", cmd_ls },
-    { "/cd",         "/cd [path]", cmd_cd },
-    { "/objseek",    "/objseek <name>", cmd_objseek },
-    { "/attach",     "/attach <name>", cmd_attach },
-    { "/detach",     "/detach <name>", cmd_detach },
-    { "/where",      "/where", cmd_where },
-    { "/quit",       "/quit", cmd_quit },
-    { "/exit",       "/quit", cmd_quit },
-    { "/help",       "/help", cmd_help },
-    { "/?",          "/help", cmd_help }
+    { "/say",        "/say <text>",        cmd_say,        nullptr },
+    { "/s",          "/say <text>",        cmd_say,        nullptr },
+    { "/shout",      "/shout <text>",      cmd_shout,      nullptr },
+    { "/whisper",    "/whisper <text>",    cmd_whisper,    nullptr },
+    { "/im",         "/im <who> <text>",   cmd_im,         complete_friend },
+    { "/r",          "/r <text>",          cmd_r,          nullptr },
+    { "/tp",         "/tp Region [x y z]", cmd_tp,         complete_landmark },
+    { "/lmark",      "/lmark [sub]",       cmd_lmark,      complete_lmark },
+    { "/landmarks",  "/lmark [sub]",       cmd_lmark,      complete_lmark },
+    { "/tpto",       "/tpto <who>",        cmd_tpto,       complete_friend },
+    { "/tprequest",  "/tprequest <who>",   cmd_tprequest,  complete_friend },
+    { "/tpcrowd",    "/tpcrowd",           cmd_tpcrowd,    nullptr },
+    { "/accept",     "/accept",            cmd_accept,     nullptr },
+    { "/home",       "/home",              cmd_home,       nullptr },
+    { "/who",        "/who",               cmd_who,        nullptr },
+    { "/nearby",     "/nearby [dist]",     cmd_nearby,     nullptr },
+    { "/friendlist", "/friendlist [sub]",  cmd_friendlist, complete_friendlist },
+    { "/friends",    "/friendlist [sub]",  cmd_friendlist, complete_friendlist },
+    { "/friend",     "/friendlist [sub]",  cmd_friendlist, complete_friendlist },
+    { "/ls",         "/ls [path]",         cmd_ls,         complete_folder },
+    { "/lsinv",      "/ls [path]",         cmd_ls,         complete_folder },
+    { "/cd",         "/cd [path]",         cmd_cd,         complete_folder },
+    { "/objseek",    "/objseek <name>",    cmd_objseek,    complete_inventory_item },
+    { "/attach",     "/attach <name>",     cmd_attach,     complete_inventory_item },
+    { "/detach",     "/detach <name>",     cmd_detach,     complete_inventory_item },
+    { "/where",      "/where",             cmd_where,      nullptr },
+    { "/quit",       "/quit",              cmd_quit,       nullptr },
+    { "/exit",       "/quit",              cmd_quit,       nullptr },
+    { "/help",       "/help",              cmd_help,       nullptr },
+    { "/?",          "/help",              cmd_help,       nullptr }
 };
 
 void client_command(Client* cl, const std::string& raw)
@@ -2753,4 +2828,30 @@ void client_command(Client* cl, const std::string& raw)
         }
     }
     say_line("* unknown command %s (try /help)", cmd.c_str());
+}
+
+std::vector<std::string> client_complete(Client* cl, const std::string& line, size_t cursor)
+{
+    size_t space_pos = line.find(' ');
+    if (space_pos == std::string::npos || cursor <= space_pos) {
+        std::vector<std::string> candidates;
+        std::string prefix = line.substr(0, cursor);
+        for (size_t i = 0; i < sizeof(G_COMMANDS) / sizeof(G_COMMANDS[0]); i++) {
+            if (match_prefix(G_COMMANDS[i].name, prefix)) {
+                candidates.push_back(G_COMMANDS[i].name);
+            }
+        }
+        return candidates;
+    }
+
+    std::string cmd, arg_prefix;
+    split_word(line.substr(0, cursor), &cmd, &arg_prefix);
+    cmd = lower(cmd);
+
+    for (size_t i = 0; i < sizeof(G_COMMANDS) / sizeof(G_COMMANDS[0]); i++) {
+        if (cmd == G_COMMANDS[i].name && G_COMMANDS[i].complete) {
+            return G_COMMANDS[i].complete(cl, arg_prefix);
+        }
+    }
+    return {};
 }

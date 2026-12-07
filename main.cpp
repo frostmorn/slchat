@@ -116,68 +116,10 @@ static void do_tab_completion(Client* cl)
         start--;
     }
     std::string prefix = g_input_buf.substr(start, g_input_cursor - start);
-    if (prefix.empty()) return;
 
-    std::vector<std::string> candidates;
-    if (prefix[0] == '/') {
-        static const char* cmds[] = {
-            "/say", "/shout", "/whisper", "/im", "/r", "/tp", "/tpto", "/tprequest", "/tpcrowd", "/accept",
-            "/home", "/who", "/nearby", "/friendlist", "/friends", "/friend", "/lmark", "/lsinv", "/ls", "/cd", "/objseek",
-            "/attach", "/detach", "/where", "/quit", "/help"
-        };
-        for (size_t i = 0; i < sizeof(cmds)/sizeof(cmds[0]); i++) {
-            if (std::string(cmds[i]).compare(0, prefix.size(), prefix) == 0) {
-                candidates.push_back(cmds[i]);
-            }
-        }
-    }
-    for (size_t i = 0; i < cl->known.size(); i++) {
-        std::string name = cl->known[i].name;
-        if (name.compare(0, prefix.size(), prefix) == 0 ||
-            lower(name).compare(0, prefix.size(), lower(prefix)) == 0) {
-            candidates.push_back(name);
-        }
-    }
-    for (size_t i = 0; i < cl->friends.size(); i++) {
-        std::string name = cl->friends[i].name;
-        if (name.compare(0, prefix.size(), prefix) == 0 ||
-            lower(name).compare(0, prefix.size(), lower(prefix)) == 0) {
-            candidates.push_back(name);
-        }
-    }
-    for (size_t i = 0; i < cl->landmarks.size(); i++) {
-        std::string name = cl->landmarks[i].name;
-        if (name.compare(0, prefix.size(), prefix) == 0 ||
-            lower(name).compare(0, prefix.size(), lower(prefix)) == 0) {
-            candidates.push_back(name);
-        }
-        std::string loc = cl->landmarks[i].location;
-        if (loc.compare(0, prefix.size(), prefix) == 0 ||
-            lower(loc).compare(0, prefix.size(), lower(loc)) == 0) {
-            candidates.push_back(loc);
-        }
-    }
-    for (auto const& pair : cl->inventory_folders) {
-        std::string fpath = get_inventory_folder_path(cl, pair.second.id);
-        if (fpath.compare(0, prefix.size(), prefix) == 0 ||
-            lower(fpath).compare(0, prefix.size(), lower(prefix)) == 0) {
-            candidates.push_back(fpath);
-        }
-    }
-    for (size_t i = 0; i < cl->inventory_items.size(); i++) {
-        std::string name = cl->inventory_items[i].name;
-        if (name.compare(0, prefix.size(), prefix) == 0 ||
-            lower(name).compare(0, prefix.size(), lower(prefix)) == 0) {
-            candidates.push_back(name);
-        }
-        std::string path = get_inventory_item_path(cl, cl->inventory_items[i]);
-        if (path.compare(0, prefix.size(), prefix) == 0 ||
-            lower(path).compare(0, prefix.size(), lower(prefix)) == 0) {
-            candidates.push_back(path);
-        }
-    }
-
+    std::vector<std::string> candidates = client_complete(cl, g_input_buf, g_input_cursor);
     if (candidates.empty()) return;
+
     std::string match = candidates[0];
     g_input_buf.replace(start, g_input_cursor - start, match);
     g_input_cursor = start + match.size();

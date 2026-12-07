@@ -410,6 +410,7 @@ void   client_connect(Client* cl);
 void   client_recv(Client* cl, Circuit* c);
 void   client_tick(Client* cl);
 void   client_command(Client* cl, const std::string& line);
+std::vector<std::string> client_complete(Client* cl, const std::string& line, size_t cursor);
 void   client_logout(Client* cl);
 void   client_shutdown(Client* cl);
 
