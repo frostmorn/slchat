@@ -141,6 +141,30 @@ int main()
     CHECK(r_flags == 0);
     CHECK(!tpr.err);
 
+    /* Inventory path and item autocomplete */
+    Client test_cl;
+    Uuid root_id = uuid_zero();
+    Uuid sub_id; uuid_parse("22222222-2222-2222-2222-222222222222", &sub_id);
+    test_cl.inventory_root_id = root_id;
+    InventoryFolder f_root; f_root.id = root_id; f_root.name = "My Inventory"; f_root.parent_id = uuid_zero();
+    InventoryFolder f_sub; f_sub.id = sub_id; f_sub.name = "Objects"; f_sub.parent_id = root_id;
+    test_cl.inventory_folders[uuid_str(root_id)] = f_root;
+    test_cl.inventory_folders[uuid_str(sub_id)] = f_sub;
+
+    InventoryItem item1;
+    item1.id = sub_id;
+    item1.folder_id = sub_id;
+    item1.name = "Awesome Sword";
+    test_cl.inventory_items.push_back(item1);
+
+    auto folder_cands = client_complete(&test_cl, "/ls Obj", 7);
+    CHECK(!folder_cands.empty());
+    CHECK(folder_cands[0] == "Objects");
+
+    auto item_cands = client_complete(&test_cl, "/objseek Aw", 10);
+    CHECK(!item_cands.empty());
+    CHECK(item_cands[0] == "Awesome Sword");
+
     printf(fails ? "%d FAILED\n" : "all tests passed\n", fails);
     return fails ? 1 : 0;
 }

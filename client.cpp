@@ -2877,10 +2877,33 @@ static std::vector<std::string> complete_friend(Client* cl, const std::string& p
 static std::vector<std::string> complete_inventory_item(Client* cl, const std::string& prefix) {
     std::vector<std::string> candidates;
     for (size_t i = 0; i < cl->inventory_items.size(); i++) {
-        if (match_prefix(cl->inventory_items[i].name, prefix)) candidates.push_back(cl->inventory_items[i].name);
-        std::string path = get_inventory_item_path(cl, cl->inventory_items[i]);
-        if (match_prefix(path, prefix)) candidates.push_back(path);
+        const auto& item = cl->inventory_items[i];
+        std::string name = item.name;
+        std::string path = get_inventory_item_path(cl, item);
+        std::string root_rel = (path.size() > 0 && path[0] == '/') ? path.substr(1) : path;
+
+        if (prefix.empty()) {
+            candidates.push_back(name);
+            continue;
+        }
+
+        if (prefix[0] == '/') {
+            if (match_prefix(path, prefix)) candidates.push_back(path);
+        } else {
+            if (match_prefix(name, prefix)) candidates.push_back(name);
+            if (match_prefix(root_rel, prefix)) candidates.push_back(root_rel);
+            if (!cl->current_inv_path.empty() && cl->current_inv_path != "/") {
+                std::string base = cl->current_inv_path;
+                if (base.back() == '/') base.pop_back();
+                if (path.compare(0, base.size(), base) == 0 && path.size() > base.size() && path[base.size()] == '/') {
+                    std::string rel = path.substr(base.size() + 1);
+                    if (match_prefix(rel, prefix)) candidates.push_back(rel);
+                }
+            }
+        }
     }
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
     return candidates;
 }
 
@@ -2888,8 +2911,31 @@ static std::vector<std::string> complete_folder(Client* cl, const std::string& p
     std::vector<std::string> candidates;
     for (auto const& pair : cl->inventory_folders) {
         std::string fpath = get_inventory_folder_path(cl, pair.second.id);
-        if (match_prefix(fpath, prefix)) candidates.push_back(fpath);
+        std::string name = pair.second.name;
+        std::string root_rel = (fpath.size() > 0 && fpath[0] == '/') ? fpath.substr(1) : fpath;
+
+        if (prefix.empty()) {
+            candidates.push_back(name);
+            continue;
+        }
+
+        if (prefix[0] == '/') {
+            if (match_prefix(fpath, prefix)) candidates.push_back(fpath);
+        } else {
+            if (match_prefix(name, prefix)) candidates.push_back(name);
+            if (match_prefix(root_rel, prefix)) candidates.push_back(root_rel);
+            if (!cl->current_inv_path.empty() && cl->current_inv_path != "/") {
+                std::string base = cl->current_inv_path;
+                if (base.back() == '/') base.pop_back();
+                if (fpath.compare(0, base.size(), base) == 0 && fpath.size() > base.size() && fpath[base.size()] == '/') {
+                    std::string rel = fpath.substr(base.size() + 1);
+                    if (match_prefix(rel, prefix)) candidates.push_back(rel);
+                }
+            }
+        }
     }
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
     return candidates;
 }
 
