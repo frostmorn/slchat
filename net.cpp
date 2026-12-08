@@ -54,7 +54,7 @@ bool circuit_init(Circuit* c, const struct sockaddr_in* peer)
 {
     bool v = c->open ? c->verbose : false;
     *c = Circuit();
-    c->fd = socket(AF_INET, SOCK_DGRAM, 0);
+    c->fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (c->fd < 0) return false;
     fcntl(c->fd, F_SETFL, fcntl(c->fd, F_GETFL, 0) | O_NONBLOCK);
     c->peer    = *peer;

@@ -633,6 +633,7 @@ void client_check_pipe(Client* cl)
 
 void client_connect(Client* cl)
 {
+    client_scan_scripts(cl);
     struct sockaddr_in peer = cl->cur.peer;
     std::string seed = cl->cur.seed_cap;
     uint64_t handle = cl->cur.handle;
@@ -697,6 +698,7 @@ void client_tick(Client* cl)
 {
     double t = now_s();
     http_pump(cl);
+    client_reap_scripts(cl);
 
     /* piped input waits while a teleport is in flight: chat sent to the circuit being left is lost */
     if (cl->tp == TP_IDLE && !cl->logging_out) client_check_pipe(cl);
@@ -754,6 +756,7 @@ void client_logout(Client* cl)
 
 void client_shutdown(Client* cl)
 {
+    client_kill_scripts(cl);
     if (cl->multi) {
         http_cancel(cl, &cl->seed);
         http_cancel(cl, &cl->eq);

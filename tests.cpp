@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <stdlib.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -28,6 +31,68 @@ static long file_size(const std::string& path)
 static bool has(const std::vector<std::string>& v, const std::string& s)
 {
     return std::find(v.begin(), v.end(), s) != v.end();
+}
+
+/* ---- helpers for the /script tests ---- */
+static std::string slurp(const std::string& path)
+{
+    std::string s;
+    FILE* f = fopen(path.c_str(), "r");
+    if (!f) return s;
+    char b[4096];
+    size_t n;
+    while ((n = fread(b, 1, sizeof b, f)) > 0) s.append(b, n);
+    fclose(f);
+    return s;
+}
+static std::string chomp(std::string s)
+{
+    while (!s.empty() && (s[s.size() - 1] == '\n' || s[s.size() - 1] == '\r')) s.resize(s.size() - 1);
+    return s;
+}
+static std::vector<std::string> split_lines(const std::string& s)
+{
+    std::vector<std::string> v;
+    size_t p = 0;
+    while (p < s.size()) {
+        size_t nl = s.find('\n', p);
+        if (nl == std::string::npos) nl = s.size();
+        v.push_back(s.substr(p, nl - p));
+        p = nl + 1;
+    }
+    return v;
+}
+static void make_script(const std::string& path, const std::string& body, mode_t mode = 0755)
+{
+    write_file(path, "w", body);
+    chmod(path.c_str(), mode);
+}
+static bool wait_for_file(const std::string& path, double secs = 5.0)
+{
+    for (double t0 = now_s(); now_s() - t0 < secs; usleep(10000))
+        if (file_size(path) > 0) return true;
+    return false;
+}
+/* runs the reaper like the main loop does, until at most n scripts are left */
+static bool wait_running(Client* c, size_t n, double secs = 5.0)
+{
+    for (double t0 = now_s(); now_s() - t0 < secs; usleep(10000)) {
+        client_reap_scripts(c);
+        if (c->running_scripts.size() <= n) return true;
+    }
+    return false;
+}
+static bool proc_alive(pid_t pid)          /* a zombie is dead for our purposes */
+{
+    std::string st = slurp("/proc/" + std::to_string((long)pid) + "/stat");
+    size_t rp = st.rfind(')');
+    return rp != std::string::npos && rp + 2 < st.size() && st[rp + 2] != 'Z';
+}
+static bool sunk_has(const std::string& needle)
+{
+    for (size_t i = 0; i < g_sunk.size(); i++)
+        if (g_sunk[i].find(needle) != std::string::npos) return true;
+    return false;
 }
 
 int main()
@@ -274,6 +339,222 @@ int main()
         CHECK(has(arg1, "Alice Liddell"));
         CHECK(client_complete(&cc, "//im Ali", 8) == arg1);             /* args: no slash added */
         CHECK(has(client_complete(&cc, "//parcel", 8), "//parcelmedia"));
+    }
+
+    /* script completion */
+    {
+        Client sc = Client();
+        auto script_cands = client_complete(&sc, "/script ", 8);
+        CHECK(has(script_cands, "scan") && has(script_cands, "list"));
+    }
+
+
+    /* /script: executable scripts run as background jobs, with list and kill */
+    {
+        char tmpl[] = "/tmp/slchat_test_home_XXXXXX";
+        std::string home = mkdtemp(tmpl);
+        std::string out = home + "/out";
+        mkdir(out.c_str(), 0755);
+        const char* old_home = getenv("HOME");
+        std::string old_home_s = old_home ? old_home : "";
+        setenv("HOME", home.c_str(), 1);
+        setenv("SL_PASSWORD", "hunter2", 1);            /* must never reach a script */
+        g_output_cb = test_sink;
+
+        Client jc = Client();
+        jc.first = "Job";
+        jc.last = "Tester";
+        jc.pipe_path = "/tmp/slpipein_Job_Tester_t";
+        jc.pipe_out_path = "/tmp/slpipeout_Job_Tester_t";
+        struct sockaddr_in peer;
+        memset(&peer, 0, sizeof peer);
+        Circuit sock;
+        CHECK(circuit_init(&sock, &peer));              /* a grid socket that scripts must not inherit */
+
+        /* first run: neither ~/.slchat nor ~/.slchat/scripts exists yet */
+        client_scan_scripts(&jc);
+        struct stat sdst;
+        std::string sd = home + "/.slchat/scripts/";
+        CHECK(stat((home + "/.slchat/scripts").c_str(), &sdst) == 0 && S_ISDIR(sdst.st_mode));
+
+        make_script(sd + "sleeper", "#!/bin/sh\nsleep 30 &\necho $! > \"$1/child\"\nwait\n");
+        make_script(sd + "trapper", "#!/bin/sh\ntrap '' TERM\necho ready > \"$1/trapper\"\nwhile :; do sleep 1; done\n");
+        make_script(sd + "holder",  "#!/bin/sh\nexec sleep 30\n");
+        make_script(sd + "quick",   "#!/bin/sh\nexit 0\n");
+        make_script(sd + "fail3",   "#!/bin/sh\nexit 3\n");
+        make_script(sd + "loud",    "#!/bin/sh\nhead -c 1000000 /dev/zero | tr '\\0' x\nhead -c 100000 /dev/zero | tr '\\0' y >&2\n");
+        make_script(sd + "Mixed",   "#!/bin/sh\necho mixed > \"$1/mixed\"\n");
+        /* the probes go through a pipe: redirecting their own stdout would show up in /proc/$$/fd/1 */
+        make_script(sd + "envdump", "#!/bin/sh\nenv > \"$1/env\"\nls /proc/$$/fd | cat > \"$1/fds\"\n"
+                                    "readlink /proc/$$/fd/0 | cat > \"$1/fd0\"\nreadlink /proc/$$/fd/1 | cat > \"$1/fd1\"\n"
+                                    "readlink /proc/$$/fd/2 | cat > \"$1/fd2\"\n");
+        make_script(sd + "noshebang", "echo hi\n");
+        make_script(sd + "plain",   "#!/bin/sh\nexit 0\n", 0644);   /* not executable */
+
+        client_scan_scripts(&jc);
+        CHECK(has(jc.available_scripts, "sleeper") && has(jc.available_scripts, "Mixed"));
+        CHECK(!has(jc.available_scripts, "plain"));
+
+        g_sunk.clear();
+        client_command(&jc, "/script");
+        CHECK(sunk_has("usage: /script") && sunk_has("  sleeper"));
+
+        /* a script sees the session, not the account password; stdio is /dev/null; no grid socket */
+        g_sunk.clear();
+        client_command(&jc, "/script envdump " + out);
+        CHECK(wait_for_file(out + "/fd2"));
+        CHECK(wait_running(&jc, 0));
+        std::string env = slurp(out + "/env");
+        CHECK(env.find("SL_NAME=Job Tester\n") != std::string::npos);
+        CHECK(env.find("SL_PIPE_IN=/tmp/slpipein_Job_Tester_t\n") != std::string::npos);
+        CHECK(env.find("SL_PIPE_OUT=/tmp/slpipeout_Job_Tester_t\n") != std::string::npos);
+        CHECK(env.find("SL_PASSWORD") == std::string::npos && env.find("hunter2") == std::string::npos);
+        CHECK(chomp(slurp(out + "/fd0")) == "/dev/null");
+        CHECK(chomp(slurp(out + "/fd1")) == "/dev/null");
+        CHECK(chomp(slurp(out + "/fd2")) == "/dev/null");
+        CHECK(!has(split_lines(slurp(out + "/fds")), std::to_string(sock.fd)));
+
+        /* stdout and stderr are not displayed (and a script writing a lot is not blocked on them) */
+        g_sunk.clear();
+        client_command(&jc, "/script loud");
+        CHECK(wait_running(&jc, 0));
+        for (size_t i = 0; i < g_sunk.size(); i++) CHECK(g_sunk[i].size() < 200);
+        CHECK(!sunk_has("xxxx") && !sunk_has("yyyy"));
+        CHECK(sunk_has("exited (0)"));
+
+        /* exit status is reported, and finished scripts are not listed */
+        g_sunk.clear();
+        client_command(&jc, "/script quick");
+        client_command(&jc, "/script fail3");
+        CHECK(wait_running(&jc, 0));
+        CHECK(sunk_has("script quick [") && sunk_has("exited (0)") && sunk_has("exited (3)"));
+        g_sunk.clear();
+        client_command(&jc, "/script list");
+        CHECK(g_sunk.size() == 1 && g_sunk[0] == "* no scripts running");
+
+        /* names keep their case */
+        client_command(&jc, "/script Mixed " + out);
+        CHECK(wait_for_file(out + "/mixed"));
+        CHECK(wait_running(&jc, 0));
+
+        /* refused launches leave nothing behind */
+        g_sunk.clear();
+        client_command(&jc, "/script ../scripts/quick");
+        CHECK(sunk_has("invalid script name"));
+        client_command(&jc, "/script plain");
+        CHECK(sunk_has("not found or not executable"));
+        client_command(&jc, "/script nosuchthing");
+        client_command(&jc, "/script noshebang");
+        CHECK(sunk_has("failed to start script noshebang"));
+        CHECK(jc.running_scripts.empty());
+
+        /* list: <launch time> <pid> <script> <args> */
+        g_sunk.clear();
+        client_command(&jc, "/script sleeper " + out + " a b");
+        CHECK(wait_for_file(out + "/child"));
+        int started_pid = 0;
+        for (size_t i = 0; i < g_sunk.size(); i++) sscanf(g_sunk[i].c_str(), "* started sleeper [pid %d]", &started_pid);
+        CHECK(started_pid > 0);
+        g_sunk.clear();
+        client_command(&jc, "/script list");
+        int h = -1, mi = -1, s = -1, lpid = 0, rows = 0;
+        char nm[64] = "";
+        for (size_t i = 0; i < g_sunk.size(); i++) {
+            if (sscanf(g_sunk[i].c_str(), " %d:%d:%d %d %63s", &h, &mi, &s, &lpid, nm) == 5) {
+                rows++;
+                CHECK(h >= 0 && h < 24 && mi >= 0 && mi < 60 && s >= 0 && s < 60);
+                CHECK(lpid == started_pid && std::string(nm) == "sleeper");
+                CHECK(g_sunk[i].size() >= (out + " a b").size() &&
+                      g_sunk[i].compare(g_sunk[i].size() - (out + " a b").size(), std::string::npos, out + " a b") == 0);
+            }
+        }
+        CHECK(rows == 1);
+
+        /* kill only touches our own running scripts */
+        g_sunk.clear();
+        client_command(&jc, "/script kill " + std::to_string((long)getpid()));  /* would be fatal if it did */
+        CHECK(sunk_has("no running script with pid"));
+        client_command(&jc, "/script kill 1");
+        client_command(&jc, "/script kill");
+        client_command(&jc, "/script kill abc");
+        client_command(&jc, "/script kill 0");
+        client_command(&jc, "/script kill -5");
+        CHECK(jc.running_scripts.size() == 1);
+
+        /* kill takes the script and what it started */
+        pid_t child = (pid_t)atol(slurp(out + "/child").c_str());
+        CHECK(child > 0 && proc_alive(child));
+        g_sunk.clear();
+        client_command(&jc, "/script kill " + std::to_string(started_pid));
+        CHECK(sunk_has("sent SIGTERM to sleeper"));
+        CHECK(wait_running(&jc, 0));
+        CHECK(sunk_has("killed by signal 15"));
+        bool child_gone = false;
+        for (double t0 = now_s(); now_s() - t0 < 3.0 && !child_gone; usleep(10000)) child_gone = !proc_alive(child);
+        CHECK(child_gone);
+        g_sunk.clear();
+        client_command(&jc, "/script list");
+        CHECK(g_sunk.size() == 1 && g_sunk[0] == "* no scripts running");
+        g_sunk.clear();
+        client_command(&jc, "/script kill " + std::to_string(started_pid));     /* already gone */
+        CHECK(sunk_has("no running script with pid"));
+
+        /* a script that ignores SIGTERM: the second kill is SIGKILL */
+        client_command(&jc, "/script trapper " + out);
+        CHECK(wait_for_file(out + "/trapper"));
+        CHECK(jc.running_scripts.size() == 1);
+        std::string tpid = std::to_string((long)jc.running_scripts[0].pid);
+        g_sunk.clear();
+        client_command(&jc, "/script kill " + tpid);
+        CHECK(sunk_has("sent SIGTERM"));
+        usleep(300000);
+        client_reap_scripts(&jc);
+        CHECK(jc.running_scripts.size() == 1);                                  /* still there */
+        client_command(&jc, "/script kill " + tpid);
+        CHECK(sunk_has("sent SIGKILL"));
+        CHECK(wait_running(&jc, 0));
+        CHECK(sunk_has("killed by signal 9"));
+
+        /* completion: sub-commands and script names; and /s still completes to /say first */
+        auto sc = client_complete(&jc, "/script ", 8);
+        CHECK(has(sc, "scan") && has(sc, "list") && has(sc, "kill") && has(sc, "sleeper"));
+        auto sk = client_complete(&jc, "/script ki", 10);
+        CHECK(sk.size() == 1 && sk[0] == "kill");
+        auto s1 = client_complete(&jc, "/s", 2);
+        CHECK(!s1.empty() && s1[0] == "/say");
+
+        /* a runaway writer cannot start scripts without end */
+        std::vector<pid_t> pids;
+        for (int i = 0; i < 32; i++) {
+            client_command(&jc, "/script holder");
+        }
+        CHECK(jc.running_scripts.size() == 32);
+        for (size_t i = 0; i < jc.running_scripts.size(); i++) pids.push_back(jc.running_scripts[i].pid);
+        g_sunk.clear();
+        client_command(&jc, "/script holder");
+        CHECK(sunk_has("too many scripts running") && jc.running_scripts.size() == 32);
+
+        /* on exit the scripts are told to stop, and are not left in the table */
+        client_kill_scripts(&jc);
+        CHECK(jc.running_scripts.empty());
+        int stopped = 0;
+        for (size_t i = 0; i < pids.size(); i++) {
+            for (double t0 = now_s(); now_s() - t0 < 3.0; usleep(10000)) {
+                int st = 0;
+                if (waitpid(pids[i], &st, WNOHANG) == pids[i]) {
+                    if (WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM) stopped++;
+                    break;
+                }
+            }
+        }
+        CHECK(stopped == 32);
+
+        circuit_close(&sock);
+        g_output_cb = nullptr;
+        unsetenv("SL_PASSWORD");
+        if (old_home) setenv("HOME", old_home_s.c_str(), 1); else unsetenv("HOME");
+        std::string rm = "rm -rf '" + home + "'";
+        if (system(rm.c_str()) != 0) printf("note: could not remove %s\n", home.c_str());
     }
 
     printf(fails ? "%d FAILED\n" : "all tests passed\n", fails);

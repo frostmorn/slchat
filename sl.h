@@ -298,6 +298,13 @@ struct CrowdCluster {
     int count;
     std::vector<std::string> member_names;
 };
+struct RunningScript {
+    pid_t       pid;
+    std::string name;
+    std::string args;
+    std::string launch_time;     /* HH:MM:SS, local time */
+    bool        term_sent = false;   /* SIGTERM already sent: the next kill is SIGKILL */
+};
 struct FriendCompare {
     bool operator()(const Friend& a, const Friend& b) const {
         if (a.online != b.online) return a.online > b.online;
@@ -395,6 +402,8 @@ struct Client {
     std::map<std::string, InventoryFolder> inventory_folders;
     std::vector<InventoryItem> inventory_items;
     std::string current_inv_path = "/";
+    std::vector<std::string> available_scripts;
+    std::vector<RunningScript> running_scripts;
 
     /* pipe input monitor: /tmp/slpipein_<First>_<Last> is a drop box, see client_check_pipe */
     std::string pipe_path;
