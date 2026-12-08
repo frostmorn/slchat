@@ -3,6 +3,8 @@
 #include "net.h"
 #include "inv.h"
 #include "cmd.h"
+#include "config.h"
+#include "util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,17 +22,6 @@
 #include <netdb.h>
 #include <curl/curl.h>
 #include <algorithm>
-
-#define CHANNEL_NAME "slchat-c11"
-#define CLIENT_VERSION "0.1.0"
-#define MAX_PACKET 1200
-
-static size_t wr_cb(char* p, size_t sz, size_t n, void* ud)
-{
-    std::string* s = (std::string*)ud;
-    s->append(p, sz * n);
-    return sz * n;
-}
 
 /* ================================================================== */
 /* circuits: sockets, reliable send/ack                                */

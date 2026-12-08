@@ -3,6 +3,7 @@
 #include "net.h"
 #include "inv.h"
 #include "cmd.h"
+#include "util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,17 +21,6 @@
 #include <netdb.h>
 #include <curl/curl.h>
 #include <algorithm>
-
-#define CHANNEL_NAME "slchat-c11"
-#define CLIENT_VERSION "0.1.0"
-#define MAX_PACKET 1200
-
-static size_t wr_cb(char* p, size_t sz, size_t n, void* ud)
-{
-    std::string* s = (std::string*)ud;
-    s->append(p, sz * n);
-    return sz * n;
-}
 
 void friends_notify(Client* cl, Rd* r, bool online)
 {
@@ -86,43 +76,6 @@ void inventory_fetch(Client* cl, const std::string& url)
     cl->inventory_in_root = true;
     cl->inventory_pending.push_back(cl->inventory_root_id);
     inventory_request_next(cl);
-}
-
-static bool parse_landmark_asset_text(const char* buffer, size_t buffer_size, Uuid* region_id, float pos[3])
-{
-    unsigned int version = 0;
-    int chars_read = 0;
-    int chars_read_total = 0;
-    int count = sscanf(buffer, "Landmark version %u\n%n", &version, &chars_read);
-    chars_read_total += chars_read;
-    if (count != 1 || chars_read_total >= (int)buffer_size) return false;
-
-    if (version == 1) {
-        double px = 128, py = 128, pz = 30;
-        count = sscanf(buffer + chars_read_total, "position %lf %lf %lf\n%n", &px, &py, &pz, &chars_read);
-        if (count == 3) {
-            pos[0] = (float)px;
-            pos[1] = (float)py;
-            pos[2] = (float)pz;
-            return true;
-        }
-    } else if (version == 2) {
-        char reg_str[256];
-        count = sscanf(buffer + chars_read_total, "region_id %254s\n%n", reg_str, &chars_read);
-        chars_read_total += chars_read;
-        if (count != 1) return false;
-        uuid_parse(reg_str, region_id);
-
-        double lx = 128, ly = 128, lz = 30;
-        count = sscanf(buffer + chars_read_total, "local_pos %lf %lf %lf\n%n", &lx, &ly, &lz, &chars_read);
-        if (count == 3) {
-            pos[0] = (float)lx;
-            pos[1] = (float)ly;
-            pos[2] = (float)lz;
-            return true;
-        }
-    }
-    return false;
 }
 
 static void inventory_add_landmark(Client* cl, const std::string& name, const Uuid& asset, size_t* changed)

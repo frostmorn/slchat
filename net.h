@@ -1,8 +1,7 @@
 /* net.h - UDP packets, circuits, HTTP pumps, event queue, chat/im handlers */
-#ifndef NET_H
-#define NET_H
-
+#pragma once
 #include "sl.h"
+
 
 bool circuit_init(Circuit* c, const struct sockaddr_in* peer);
 void circuit_close(Circuit* c);
@@ -31,4 +30,3 @@ int32_t send_parcel_request(Client* cl);
 void start_teleport(Client* cl, const std::string& region, const float pos[3]);
 void start_landmark_teleport(Client* cl, const Uuid& asset_id, const std::string& name);
 
-#endif

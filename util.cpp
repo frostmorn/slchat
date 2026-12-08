@@ -8,6 +8,13 @@
 #include <ctype.h>
 #include <algorithm>
 
+double now_s()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
 /* ================================================================== */
 /* MD5 (RFC 1321)                                                      */
 /* ================================================================== */
@@ -563,4 +570,54 @@ bool xmlrpc_parse_response(const std::string& xml, Val* out, std::string* fault)
     const XNode* value  = param ? xn_child(*param, "value") : NULL;
     if (!value) return false;
     return xr_value(*value, out, 0);
+}
+
+// String tools
+
+/* remote text may contain terminal escapes: neutralise control bytes */
+std::string clean(const std::string& s)
+{
+    std::string o = s;
+    for (size_t i = 0; i < o.size(); i++) {
+        unsigned char c = (unsigned char)o[i];
+        if ((c < 0x20 && c != '\n') || c == 0x7f) o[i] = '?';
+    }
+    return o;
+}
+
+std::string trim(const std::string& s)
+{
+    size_t a = 0, b = s.size();
+    while (a < b && isspace((unsigned char)s[a])) a++;
+    while (b > a && isspace((unsigned char)s[b - 1])) b--;
+    return s.substr(a, b - a);
+}
+
+std::string unquote(const std::string& s)
+{
+    if (s.size() >= 2 && s[0] == '"' && s[s.size() - 1] == '"') return s.substr(1, s.size() - 2);
+    return s;
+}
+
+std::string lower(std::string s)
+{
+    for (size_t i = 0; i < s.size(); i++) s[i] = (char)tolower((unsigned char)s[i]);
+    return s;
+}
+
+/* cut to max bytes without splitting a UTF-8 sequence */
+std::string utf8_trunc(const std::string& s, size_t max)
+{
+    if (s.size() <= max) return s;
+    size_t n = max;
+    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+    return s.substr(0, n);
+}
+
+// Default CURL callback
+size_t wr_cb(char* p, size_t sz, size_t n, void* ud)
+{
+    std::string* s = (std::string*)ud;
+    s->append(p, sz * n);
+    return sz * n;
 }

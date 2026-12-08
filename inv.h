@@ -1,6 +1,5 @@
 /* inv.h - Inventory crawling, landmarks, folder/item path resolution */
-#ifndef INV_H
-#define INV_H
+#pragma once
 
 #include "sl.h"
 
@@ -18,4 +17,3 @@ void save_friends(Client* cl);
 void load_landmarks(Client* cl);
 void save_landmarks(Client* cl);
 
-#endif

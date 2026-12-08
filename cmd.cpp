@@ -3,6 +3,7 @@
 #include "net.h"
 #include "inv.h"
 #include "cmd.h"
+#include "util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,17 +25,6 @@
 #include <netdb.h>
 #include <curl/curl.h>
 #include <algorithm>
-
-#define CHANNEL_NAME "slchat-c11"
-#define CLIENT_VERSION "0.1.0"
-#define MAX_PACKET 1200
-
-static size_t wr_cb(char* p, size_t sz, size_t n, void* ud)
-{
-    std::string* s = (std::string*)ud;
-    s->append(p, sz * n);
-    return sz * n;
-}
 
 /* ================================================================== */
 /* console commands                                                    */
@@ -941,10 +931,6 @@ static bool match_prefix(const std::string& str, const std::string& prefix) {
     if (str.compare(0, prefix.size(), prefix) == 0) return true;
     if (lower(str).compare(0, prefix.size(), lower(prefix)) == 0) return true;
     return false;
-}
-
-static std::vector<std::string> complete_none(Client* cl, const std::string& prefix) {
-    return {};
 }
 
 static std::vector<std::string> complete_landmark(Client* cl, const std::string& prefix) {

@@ -1,15 +1,8 @@
 /* core.h - Client lifecycle, init, tick, shutdown, logout, login, and helpers */
-#ifndef CORE_H
-#define CORE_H
+#pragma once 
 
 #include "sl.h"
-
 double now_s();
-std::string lower(std::string s);
-std::string trim(const std::string& s);
-std::string clean(const std::string& s);
-std::string unquote(const std::string& s);
-std::string utf8_trunc(const std::string& s, size_t max);
 void say_line(const char* fmt, ...);
 
 #define VLOG(cl, ...) do { if ((cl)->verbose) { printf("[v] "); say_line(__VA_ARGS__); } } while (0)
@@ -33,4 +26,3 @@ void client_shutdown(Client* cl);
 extern std::vector<std::string>* g_captured_lines;
 extern Client* g_capturing_client;
 
-#endif
