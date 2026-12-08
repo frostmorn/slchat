@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <signal.h>
 #include <unistd.h>
 #include <poll.h>
@@ -94,8 +95,20 @@ static void redraw_input()
     refresh();
 }
 
-static void ncurses_output(const std::string& line)
+/* "[HH:MM] " in local time, taken when the line is shown.  Done here and not in say_line() so that
+ * the output of //commands, which is sent to local chat, does not get timestamps. */
+static std::string time_prefix()
 {
+    time_t t = time(NULL);
+    struct tm tmv;
+    char buf[16];
+    if (!localtime_r(&t, &tmv) || strftime(buf, sizeof buf, "[%H:%M] ", &tmv) == 0) return "";
+    return buf;
+}
+
+static void ncurses_output(const std::string& raw_line)
+{
+    std::string line = time_prefix() + raw_line;
     g_chat_history_lines.push_back(line);
     if (g_scroll_offset > 0) {
         g_scroll_offset++;

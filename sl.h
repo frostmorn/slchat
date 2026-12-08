@@ -396,12 +396,17 @@ struct Client {
     std::vector<InventoryItem> inventory_items;
     std::string current_inv_path = "/";
 
-    /* pipe input monitor */
+    /* pipe input monitor: /tmp/slpipein_<First>_<Last> is a drop box, see client_check_pipe */
     std::string pipe_path;
-    bool        pipe_exists;
-    ino_t       pipe_inode;
-    off_t       pipe_offset;
-    std::string pipe_leftover;
+    std::string pipe_leftover;          /* last line that has no newline yet */
+    double      pipe_leftover_at = 0;
+    bool        pipe_warned = false;
+
+    /* pending /parcelmedia request (parcel_report_seq 0 = none) */
+    int32_t     parcel_seq = 0;                 /* last ParcelPropertiesRequest SequenceID we used */
+    int32_t     parcel_report_seq = 0;
+    bool        parcel_report_to_chat = false;  /* it was typed as //parcelmedia */
+    double      parcel_report_deadline = 0;
 
     /* pipe output monitor */
     std::string pipe_out_path;

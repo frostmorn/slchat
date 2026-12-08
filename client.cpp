@@ -41,8 +41,11 @@ static Client* g_active_client = nullptr;
 static void write_pipe_out(Client* cl, const std::string& text)
 {
     if (cl->pipe_out_path.empty()) return;
-    FILE* f = fopen(cl->pipe_out_path.c_str(), "ab");
-    if (!f) return;
+    /* O_NOFOLLOW + 0600: never write through a symlink, never create a world-readable copy of our chat */
+    int fd = open(cl->pipe_out_path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE* f = fdopen(fd, "ab");
+    if (!f) { close(fd); return; }
 
     size_t pos = 0;
     while (pos < text.size()) {
@@ -246,7 +249,8 @@ static std::string val_dump(const Val* v)
     return "?";
 }
 
-static bool parse_friend_entry(const Val* b, Uuid* id_out, std::string* name_out, bool* online_out)
+static bool parse_friend_entry(const Val* b, Uuid* id_out, std::string* name_out, bool* online_out,
+                               bool* online_known = nullptr)
 {
     if (!b || b->t != Val::MAP) return false;
 
@@ -288,12 +292,14 @@ static bool parse_friend_entry(const Val* b, Uuid* id_out, std::string* name_out
     if (!on_v) on_v = val_get(b, "Online");
     if (!on_v) on_v = val_get(b, "is_online");
     if (!on_v) on_v = val_get(b, "is-online");
+    bool known = false;                                 /* a missing flag means "don't know", not "offline" */
     if (on_v) {
-        if (on_v->t == Val::BOOL) online = on_v->b;
-        else if (on_v->t == Val::INT) online = (on_v->i != 0);
-        else if (on_v->t == Val::STR) online = (on_v->s == "true" || on_v->s == "1");
+        if (on_v->t == Val::BOOL) { online = on_v->b; known = true; }
+        else if (on_v->t == Val::INT) { online = (on_v->i != 0); known = true; }
+        else if (on_v->t == Val::STR) { online = (on_v->s == "true" || on_v->s == "1"); known = true; }
     }
     *online_out = online;
+    if (online_known) *online_known = known;
 
     return true;
 }
@@ -637,6 +643,65 @@ static void send_chat(Client* cl, const std::string& text, int type)
     send_msg(&cl->cur, MSG_ChatFromViewer, b, true);
 }
 
+/* ---- /parcelmedia ---------------------------------------------------------------------------- */
+
+/* Say a /parcelmedia answer where the command was typed: the terminal, or local chat for //parcelmedia
+ * (the answer comes later, so the synchronous output capture of // cannot be used for it). */
+static void parcel_say(Client* cl, const std::vector<std::string>& lines)
+{
+    if (!cl->parcel_report_to_chat) {
+        for (size_t i = 0; i < lines.size(); i++) say_line("%s", lines[i].c_str());
+        return;
+    }
+    std::string chunk;
+    for (size_t i = 0; i < lines.size(); i++) {
+        if (!chunk.empty() && chunk.size() + 1 + lines[i].size() > 1000) {
+            send_chat(cl, chunk, CHAT_NORMAL);
+            chunk.clear();
+        }
+        chunk += chunk.empty() ? lines[i] : "\n" + lines[i];
+    }
+    if (!chunk.empty()) send_chat(cl, chunk, CHAT_NORMAL);
+}
+
+/* Ask the sim which parcel covers the avatar, the way the viewer does: the 4 m cell around the
+ * position, SnapSelection off.  The sim echoes our own positive SequenceID, which tells the answer
+ * apart from selection/hover/collision replies (negative ids) and from pushed updates. */
+static int32_t send_parcel_request(Client* cl)
+{
+    float x = cl->pos[0] < 0 ? 0 : cl->pos[0];
+    float y = cl->pos[1] < 0 ? 0 : cl->pos[1];
+    float west = 4.0f * floorf(x / 4.0f), south = 4.0f * floorf(y / 4.0f);
+    int32_t seq = ++cl->parcel_seq;
+    Buf b;
+    agent_block(cl, b);
+    put_u32(b, (uint32_t)seq);
+    put_f32(b, west);
+    put_f32(b, south);
+    put_f32(b, west + 4.0f);
+    put_f32(b, south + 4.0f);
+    put_u8(b, 0);                                       /* SnapSelection */
+    send_msg(&cl->cur, MSG_ParcelPropertiesRequest, b, true);
+    return seq;
+}
+
+/* ParcelProperties, from UDP (OpenSim, old sims) or from the event queue (main grid). */
+static void on_parcel_properties(Client* cl, int32_t result, int32_t seq, const std::string& name,
+                                 const std::string& music, const std::string& media)
+{
+    if (cl->parcel_report_seq == 0 || seq != cl->parcel_report_seq) return;
+    cl->parcel_report_seq = 0;
+    std::vector<std::string> lines;
+    if (result < 0) {                                   /* PARCEL_RESULT_NO_DATA */
+        lines.push_back("* no parcel data for this position");
+    } else {
+        lines.push_back("* parcel: " + clean(name));
+        lines.push_back("* media url: " + (media.empty() ? std::string("(none)") : clean(media)));
+        lines.push_back("* music url: " + (music.empty() ? std::string("(none)") : clean(music)));
+    }
+    parcel_say(cl, lines);
+}
+
 static void send_im(Client* cl, const Uuid& to, const std::string& text)
 {
     Buf b;
@@ -878,12 +943,12 @@ static void on_friends(Client* cl, long status, const std::string& resp)
             for (size_t i = 0; i < list->vals.size(); i++) {
                 Uuid id;
                 std::string name;
-                bool online = false;
-                if (parse_friend_entry(&list->vals[i], &id, &name, &online)) {
+                bool online = false, known = false;
+                if (parse_friend_entry(&list->vals[i], &id, &name, &online, &known)) {
                     bool found = false;
                     for (size_t j = 0; j < cl->friends.size(); j++) {
                         if (uuid_eq(cl->friends[j].id, id)) {
-                            if (cl->friends[j].online != online) {
+                            if (known && cl->friends[j].online != online) {
                                 cl->friends[j].online = online;
                                 updated++;
                             }
@@ -906,6 +971,26 @@ static void on_friends(Client* cl, long status, const std::string& resp)
                 save_friends(cl);
                 if (added > 0) say_line("* loaded %zu new friends from capability", added);
             }
+        }
+    }
+}
+
+/* OnlineNotification / OfflineNotification have a Variable AgentBlock, so the body is
+ * [count:u8][AgentID * count]: the sim batches every friend whose state changed (all the online
+ * friends in one message right after login).  Only a real change is announced. */
+static void friends_notify(Client* cl, Rd* r, bool online)
+{
+    int n = rd_u8(r);
+    for (int k = 0; k < n && !r->err; k++) {
+        Uuid id = rd_uuid(r);
+        if (r->err) break;
+        for (size_t i = 0; i < cl->friends.size(); i++) {
+            if (!uuid_eq(cl->friends[i].id, id)) continue;
+            if (cl->friends[i].online != online) {
+                cl->friends[i].online = online;
+                say_line("* %s %s", clean(cl->friends[i].name).c_str(), online ? "came online" : "went offline");
+            }
+            break;
         }
     }
 }
@@ -1366,6 +1451,15 @@ static void handle_event(Client* cl, const std::string& name, const Val* body)
         say_line("* crossed a region border (not supported, expect trouble)");
     } else if (name == "ChatterBoxInvitation") {
         say_line("* incoming group/conference IM invitation (not supported)");
+    } else if (name == "ParcelProperties") {
+        /* the main grid sends this here instead of over UDP: same blocks, as LLSD */
+        const Val* pd = val_at(val_get(body, "ParcelData"), 0);
+        if (pd) {
+            on_parcel_properties(cl, (int32_t)val_int(val_get(pd, "RequestResult")),
+                                 (int32_t)val_int(val_get(pd, "SequenceID")),
+                                 val_str(val_get(pd, "Name")), val_str(val_get(pd, "MusicURL")),
+                                 val_str(val_get(pd, "MediaURL")));
+        }
     } else {
         VLOG(cl, "event %s", name.c_str());
     }
@@ -1797,43 +1891,22 @@ static void handle_message(Client* cl, Circuit* c, uint32_t key, Rd* r)
     case MSG_LogoutReply:
         cl->done = true;
         break;
-    case MSG_OnlineNotification: {
-        Uuid id = rd_uuid(r);
-        if (!r->err) {
-            std::string fname = uuid_str(id);
-            bool found = false;
-            for (size_t i = 0; i < cl->friends.size(); i++) {
-                if (uuid_eq(cl->friends[i].id, id)) {
-                    cl->friends[i].online = true;
-                    fname = cl->friends[i].name;
-                    found = true;
-                    break;
-                }
-            }
-            if (found) {
-                save_friends(cl);
-                say_line("* %s came online", clean(fname).c_str());
-            }
-        }
-        break; }
-    case MSG_OfflineNotification: {
-        Uuid id = rd_uuid(r);
-        if (!r->err) {
-            std::string fname = uuid_str(id);
-            bool found = false;
-            for (size_t i = 0; i < cl->friends.size(); i++) {
-                if (uuid_eq(cl->friends[i].id, id)) {
-                    cl->friends[i].online = false;
-                    fname = cl->friends[i].name;
-                    found = true;
-                    break;
-                }
-            }
-            if (found) {
-                save_friends(cl);
-                say_line("* %s went offline", clean(fname).c_str());
-            }
-        }
+    case MSG_OnlineNotification:  friends_notify(cl, r, true);  break;
+    case MSG_OfflineNotification: friends_notify(cl, r, false); break;
+    case MSG_ParcelProperties: {
+        /* UDP is deprecated for this one, but OpenSim and old sims still use it */
+        int32_t result = (int32_t)rd_u32(r);
+        int32_t seq = (int32_t)rd_u32(r);
+        rd_u8(r);                                       /* SnapSelection */
+        rd_skip(r, 4 * 4);                              /* Self/Other/PublicCount, LocalID */
+        rd_skip(r, 16 + 1 + 4 + 4 + 4 + 4 + 12 + 12);   /* OwnerID .. AABBMax */
+        rd_skip(r, rd_u16(r));                          /* Bitmap */
+        rd_skip(r, 4 + 1 + 8 * 4 + 4 + 4 + 4 + 4);      /* Area .. SalePrice */
+        std::string name = rd_str1(r);
+        rd_str1(r);                                     /* Desc */
+        std::string music = rd_str1(r);
+        std::string media = rd_str1(r);
+        if (!r->err) on_parcel_properties(cl, result, seq, name, music, media);
         break; }
     default:
         VLOG(cl, "unhandled message %08x %s", key, message_name(key));
@@ -1916,115 +1989,140 @@ void client_recv(Client* cl, Circuit* c)
 /* connect / tick / logout                                             */
 /* ================================================================== */
 
+/* send_chat() keeps at most this many bytes of a chat message and drops the rest, so the pipe must
+ * never hand it more: pieces are cut here, and a piece never ends inside a UTF-8 character. */
+static const size_t PIPE_MSG_MAX = 1023;
+
+static std::string pipe_cut(const std::string& s)
+{
+    std::string part = utf8_trunc(s, PIPE_MSG_MAX);
+    return part.empty() ? s.substr(0, PIPE_MSG_MAX) : part;     /* not UTF-8 at all: cut by bytes */
+}
+
+/* Lines taken from the pipe file, handled like typed input.  Commands run one by one; a run of plain
+ * lines becomes ONE multi-line chat message (up to PIPE_MSG_MAX bytes, longer lines are cut). */
+static void pipe_dispatch(Client* cl, const std::vector<std::string>& parsed_lines)
+{
+    std::string current_msg;
+    auto flush_msg = [&](const std::string& m) {
+        std::string trimmed = trim(m);
+        if (!trimmed.empty()) {
+            client_command(cl, trimmed);
+        }
+    };
+
+    for (size_t i = 0; i < parsed_lines.size(); i++) {
+        std::string line_str = parsed_lines[i];
+        bool is_cmd = (!line_str.empty() && line_str[0] == '/');
+
+        if (is_cmd) {
+            if (!current_msg.empty()) {
+                flush_msg(current_msg);
+                current_msg.clear();
+            }
+            while (line_str.size() > PIPE_MSG_MAX) {
+                std::string part = pipe_cut(line_str);
+                line_str = line_str.substr(part.size());
+                flush_msg(part);
+            }
+            flush_msg(line_str);
+        } else {
+            while (line_str.size() > PIPE_MSG_MAX) {
+                std::string part = pipe_cut(line_str);
+                line_str = line_str.substr(part.size());
+                if (!current_msg.empty()) {
+                    flush_msg(current_msg);
+                    current_msg.clear();
+                }
+                flush_msg(part);
+            }
+            if (current_msg.empty()) {
+                current_msg = line_str;
+            } else {
+                if (current_msg.size() + 1 + line_str.size() <= PIPE_MSG_MAX) {
+                    current_msg += "\n" + line_str;
+                } else {
+                    flush_msg(current_msg);
+                    current_msg = line_str;
+                }
+            }
+        }
+    }
+    if (!current_msg.empty()) {
+        flush_msg(current_msg);
+    }
+}
+
+/* How long a line without a newline may sit in the pipe before it is sent anyway.  A writer that
+ * produces a line in pieces (a bot streaming text, printf, echo -n) is not cut in the middle. */
+static const double PIPE_IDLE_FLUSH = 0.5;
+
+/* slpipein: lines written to /tmp/slpipein_<First>_<Last> are handled as if they were typed.
+ *
+ * The file is a drop box: everything in it is consumed and the file is emptied again.  Following
+ * it by offset (like tail -f) cannot tell "appended" apart from "overwritten with something at
+ * least as long" (echo msg > file), from an identical rewrite, or from rm + recreate when the
+ * inode gets reused, so such messages were lost or cut in the middle. */
 void client_check_pipe(Client* cl)
 {
     if (cl->pipe_path.empty()) return;
+
+    std::string data;
     struct stat st;
-    if (stat(cl->pipe_path.c_str(), &st) != 0) {
-        if (cl->pipe_exists) {
-            cl->pipe_exists = false;
-            cl->pipe_inode = 0;
-            cl->pipe_offset = 0;
-            cl->pipe_leftover.clear();
-        }
-        return;
-    }
-
-    if (!cl->pipe_exists || st.st_ino != cl->pipe_inode || st.st_size < cl->pipe_offset) {
-        cl->pipe_exists = true;
-        cl->pipe_inode = st.st_ino;
-        cl->pipe_offset = 0;
-        cl->pipe_leftover.clear();
-    }
-
-    if (st.st_size > cl->pipe_offset) {
-        FILE* f = fopen(cl->pipe_path.c_str(), "rb");
-        if (f) {
-            if (fseek(f, cl->pipe_offset, SEEK_SET) == 0) {
-                std::vector<char> buf(st.st_size - cl->pipe_offset + 1);
-                size_t n = fread(buf.data(), 1, st.st_size - cl->pipe_offset, f);
-                if (n > 0) {
-                    buf[n] = '\0';
-                    cl->pipe_offset = st.st_size;
-
-                    std::string chunk = cl->pipe_leftover + std::string(buf.data(), n);
-                    cl->pipe_leftover.clear();
-
-                    std::vector<std::string> parsed_lines;
-                    size_t pos = 0;
-                    while (true) {
-                        size_t nl = chunk.find('\n', pos);
-                        if (nl == std::string::npos) {
-                            std::string line = chunk.substr(pos);
-                            if (!line.empty()) {
-                                if (line[line.size() - 1] == '\r') {
-                                    line.resize(line.size() - 1);
-                                }
-                                parsed_lines.push_back(line);
-                            }
-                            break;
-                        }
-                        std::string line = chunk.substr(pos, nl - pos);
-                        pos = nl + 1;
-                        if (!line.empty() && line[line.size() - 1] == '\r') {
-                            line.resize(line.size() - 1);
-                        }
-                        parsed_lines.push_back(line);
-                    }
-
-                    std::string current_msg;
-                    auto flush_msg = [&](const std::string& m) {
-                        std::string trimmed = trim(m);
-                        if (!trimmed.empty()) {
-                            client_command(cl, trimmed);
-                        }
-                    };
-
-                    for (size_t i = 0; i < parsed_lines.size(); i++) {
-                        std::string line_str = parsed_lines[i];
-                        bool is_cmd = (!line_str.empty() && line_str[0] == '/');
-
-                        if (is_cmd) {
-                            if (!current_msg.empty()) {
-                                flush_msg(current_msg);
-                                current_msg.clear();
-                            }
-                            while (line_str.size() > 1024) {
-                                std::string part = line_str.substr(0, 1024);
-                                line_str = line_str.substr(1024);
-                                flush_msg(part);
-                            }
-                            flush_msg(line_str);
-                        } else {
-                            while (line_str.size() > 1024) {
-                                std::string part = line_str.substr(0, 1024);
-                                line_str = line_str.substr(1024);
-                                if (!current_msg.empty()) {
-                                    flush_msg(current_msg);
-                                    current_msg.clear();
-                                }
-                                flush_msg(part);
-                            }
-                            if (current_msg.empty()) {
-                                current_msg = line_str;
-                            } else {
-                                if (current_msg.size() + 1 + line_str.size() <= 1024) {
-                                    current_msg += "\n" + line_str;
-                                } else {
-                                    flush_msg(current_msg);
-                                    current_msg = line_str;
-                                }
-                            }
-                        }
-                    }
-                    if (!current_msg.empty()) {
-                        flush_msg(current_msg);
-                    }
-                }
+    if (stat(cl->pipe_path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        int fd = open(cl->pipe_path.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            if (!cl->pipe_warned) {
+                cl->pipe_warned = true;
+                say_line("* cannot use %s: %s", cl->pipe_path.c_str(), strerror(errno));
             }
-            fclose(f);
+            return;
         }
+        const size_t cap = 1u << 20;                    /* a runaway writer must not stall the UI */
+        char buf[4096];
+        for (;;) {
+            ssize_t n;
+            while ((n = read(fd, buf, sizeof buf)) > 0 && data.size() < cap) data.append(buf, (size_t)n);
+            struct stat st2;
+            /* more may have been appended while we read: go round again until the size is stable */
+            if (n < 0 || data.size() >= cap || fstat(fd, &st2) != 0 || (size_t)st2.st_size <= data.size()) break;
+        }
+        /* empty it before acting on the data, so a failure here cannot make us repeat the lines */
+        if (ftruncate(fd, 0) != 0) {
+            if (!cl->pipe_warned) {
+                cl->pipe_warned = true;
+                say_line("* cannot empty %s: %s", cl->pipe_path.c_str(), strerror(errno));
+            }
+            close(fd);
+            return;
+        }
+        close(fd);
+        /* a writer that kept its own file offset across our truncate leaves a hole of NULs */
+        data.erase(std::remove(data.begin(), data.end(), '\0'), data.end());
     }
+
+    double now = now_s();
+    std::vector<std::string> lines;
+    if (!data.empty()) {
+        std::string chunk = cl->pipe_leftover + data;
+        cl->pipe_leftover.clear();
+        size_t pos = 0;
+        for (;;) {
+            size_t nl = chunk.find('\n', pos);
+            if (nl == std::string::npos) { cl->pipe_leftover = chunk.substr(pos); break; }
+            std::string line = chunk.substr(pos, nl - pos);
+            if (!line.empty() && line[line.size() - 1] == '\r') line.resize(line.size() - 1);
+            lines.push_back(line);
+            pos = nl + 1;
+        }
+        cl->pipe_leftover_at = now;
+    } else if (!cl->pipe_leftover.empty() && now - cl->pipe_leftover_at >= PIPE_IDLE_FLUSH) {
+        std::string line = cl->pipe_leftover;
+        cl->pipe_leftover.clear();
+        if (!line.empty() && line[line.size() - 1] == '\r') line.resize(line.size() - 1);
+        lines.push_back(line);
+    }
+    if (!lines.empty()) pipe_dispatch(cl, lines);
 }
 
 void client_connect(Client* cl)
@@ -2050,32 +2148,43 @@ void client_connect(Client* cl)
     g_active_client = cl;
 
     cl->pipe_path = "/tmp/slpipein_" + av;
-    FILE* f = fopen(cl->pipe_path.c_str(), "w");
-    if (f) fclose(f);
-    cl->pipe_exists = true;
-    struct stat st;
-    if (stat(cl->pipe_path.c_str(), &st) == 0) {
-        cl->pipe_inode = st.st_ino;
-        cl->pipe_offset = st.st_size;
-    } else {
-        cl->pipe_inode = 0;
-        cl->pipe_offset = 0;
-    }
+    /* fresh and empty (old lines are not replayed); 0600 + O_NOFOLLOW so nobody else can speak
+     * through our avatar or point the path at one of our files */
+    int pfd = open(cl->pipe_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    int perr = errno;
     cl->pipe_leftover.clear();
-    say_line("* pipe input monitor active: %s", cl->pipe_path.c_str());
-
-    cl->pipe_out_path = "/tmp/slpipeout_" + av;
-    FILE* f_out = fopen(cl->pipe_out_path.c_str(), "w");
-    if (f_out) fclose(f_out);
-    cl->pipe_out_exists = true;
-    if (stat(cl->pipe_out_path.c_str(), &st) == 0) {
-        cl->pipe_out_inode = st.st_ino;
-        cl->pipe_out_offset = st.st_size;
+    cl->pipe_leftover_at = 0;
+    cl->pipe_warned = false;
+    if (pfd >= 0) {
+        close(pfd);
+        say_line("* pipe input monitor active: %s", cl->pipe_path.c_str());
     } else {
-        cl->pipe_out_inode = 0;
-        cl->pipe_out_offset = 0;
+        say_line("* pipe input disabled, cannot create %s: %s", cl->pipe_path.c_str(), strerror(perr));
+        cl->pipe_path.clear();
     }
-    say_line("* pipe output monitor active: %s", cl->pipe_out_path.c_str());
+
+    /* slpipeout: everything shown (see say_line) is appended here.  Same precautions as the input
+     * file, and 0600 matters even more: this file carries IMs */
+    cl->pipe_out_path = "/tmp/slpipeout_" + av;
+    int ofd = open(cl->pipe_out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    int oerr = errno;
+    if (ofd >= 0) {
+        struct stat st;
+        close(ofd);
+        cl->pipe_out_exists = true;
+        if (stat(cl->pipe_out_path.c_str(), &st) == 0) {
+            cl->pipe_out_inode = st.st_ino;
+            cl->pipe_out_offset = st.st_size;
+        } else {
+            cl->pipe_out_inode = 0;
+            cl->pipe_out_offset = 0;
+        }
+        say_line("* pipe output monitor active: %s", cl->pipe_out_path.c_str());
+    } else {
+        say_line("* pipe output disabled, cannot create %s: %s", cl->pipe_out_path.c_str(), strerror(oerr));
+        cl->pipe_out_path.clear();
+        cl->pipe_out_exists = false;
+    }
 }
 
 void client_tick(Client* cl)
@@ -2083,7 +2192,13 @@ void client_tick(Client* cl)
     double t = now_s();
     http_pump(cl);
 
-    client_check_pipe(cl);
+    /* piped input waits while a teleport is in flight: chat sent to the circuit being left is lost */
+    if (cl->tp == TP_IDLE && !cl->logging_out) client_check_pipe(cl);
+
+    if (cl->parcel_report_seq != 0 && t >= cl->parcel_report_deadline) {
+        cl->parcel_report_seq = 0;
+        parcel_say(cl, std::vector<std::string>(1, "* no parcel info received from the sim"));
+    }
 
     if (cl->eq_retry_at > 0 && t >= cl->eq_retry_at) {
         cl->eq_retry_at = 0;
@@ -2297,27 +2412,26 @@ static void load_friends(Client* cl)
         std::string id_str = line.substr(0, sp1);
         size_t sp2 = line.find(' ', sp1 + 1);
         if (sp2 == std::string::npos) continue;
-        std::string on_str = line.substr(sp1 + 1, sp2 - (sp1 + 1));
+        /* field 2 is the online flag as it was when the last session ended; it says nothing about
+         * now (the sim reports who is online after login), so it is not restored */
         std::string name = trim(line.substr(sp2 + 1));
         Uuid id;
         if (uuid_parse(id_str.c_str(), &id)) {
-            bool online = (atoi(on_str.c_str()) != 0);
             if (name.empty()) name = uuid_str(id);
             bool found = false;
             for (size_t i = 0; i < cl->friends.size(); i++) {
                 if (uuid_eq(cl->friends[i].id, id)) {
-                    cl->friends[i].online = online;
                     cl->friends[i].name = name;
                     found = true;
                     break;
                 }
             }
             if (!found) {
-                cl->friends.push_back({id, name, online});
+                cl->friends.push_back({id, name, false});
                 known_add(cl, id, name);
                 count++;
             }
-            VLOG(cl, "friend [file]: %s (%s) online=%d", name.c_str(), uuid_str(id).c_str(), online);
+            VLOG(cl, "friend [file]: %s (%s)", name.c_str(), uuid_str(id).c_str());
         }
     }
     fclose(f);
@@ -2395,6 +2509,7 @@ struct NearbyCompare {
 static void print_help()
 {
     say_line("plain text        say in local chat");
+    say_line("//<command>       run a command and say its output in local chat");
     say_line("/shout /whisper   local chat, louder or quieter");
     say_line("/im <who> <text>  who = uuid, \"quoted name\" or a name seen in chat/IM");
     say_line("/r <text>         reply to the last IM sender");
@@ -2418,6 +2533,7 @@ static void print_help()
     say_line("/attach <name>    attach an object by name or full path");
     say_line("/detach <name>    detach an object by name or full path");
     say_line("/where            current region and position");
+    say_line("/parcelmedia      media and music URL of the current parcel (/media)");
     say_line("/quit             log out");
 }
 
@@ -2851,13 +2967,12 @@ static void cmd_friend_add(Client* cl, const std::string& arg) {
     bool found = false;
     for (size_t i = 0; i < cl->friends.size(); i++) {
         if ((!uuid_is_zero(id) && uuid_eq(cl->friends[i].id, id)) || lower(cl->friends[i].name) == lower(name)) {
-            cl->friends[i].online = true;
             found = true;
             break;
         }
     }
     if (!found) {
-        cl->friends.push_back({id, name, true});
+        cl->friends.push_back({id, name, false});
         known_add(cl, id, name);
     }
     save_friends(cl);
@@ -3030,6 +3145,13 @@ static void cmd_detach(Client* cl, const std::string& arg) {
 static void cmd_where(Client* cl, const std::string& arg) {
     say_line("* %s <%.0f, %.0f, %.0f>", clean(cl->cur.sim_name).c_str(), cl->pos[0], cl->pos[1], cl->pos[2]);
 }
+static void cmd_parcelmedia(Client* cl, const std::string& arg) {
+    /* asks the sim; the answer is printed by on_parcel_properties (commands run as //parcelmedia
+     * have g_captured_lines set, which is how we know to answer in local chat) */
+    cl->parcel_report_to_chat = (g_captured_lines != nullptr);
+    cl->parcel_report_deadline = now_s() + 3.0;
+    cl->parcel_report_seq = send_parcel_request(cl);
+}
 static void cmd_quit(Client* cl, const std::string& arg) { client_logout(cl); }
 static void cmd_help(Client* cl, const std::string& arg) { print_help(); }
 
@@ -3189,6 +3311,8 @@ static const CommandDef G_COMMANDS[] = {
     { "/attach",     "/attach <name>",     cmd_attach,     complete_inventory_item },
     { "/detach",     "/detach <name>",     cmd_detach,     complete_inventory_item },
     { "/where",      "/where",             cmd_where,      nullptr },
+    { "/parcelmedia", "/parcelmedia",      cmd_parcelmedia, nullptr },
+    { "/media",      "/parcelmedia",       cmd_parcelmedia, nullptr },
     { "/quit",       "/quit",              cmd_quit,       nullptr },
     { "/exit",       "/quit",              cmd_quit,       nullptr },
     { "/help",       "/help",              cmd_help,       nullptr },
@@ -3264,6 +3388,18 @@ void client_command(Client* cl, const std::string& raw)
 
 std::vector<std::string> client_complete(Client* cl, const std::string& line, size_t cursor)
 {
+    /* "//cmd" is "/cmd" with the output said in local chat: complete the "/cmd" part and keep the
+     * extra slash on command names (the caller replaces the whole word, slashes included) */
+    if (cursor >= 2 && line.compare(0, 2, "//") == 0 && (line.size() < 3 || line[2] != '/')) {
+        std::string rest = line.substr(1);
+        std::vector<std::string> c = client_complete(cl, rest, cursor - 1);
+        size_t sp = rest.find(' ');
+        if (sp == std::string::npos || cursor - 1 <= sp) {
+            for (size_t i = 0; i < c.size(); i++) c[i] = "/" + c[i];
+        }
+        return c;
+    }
+
     size_t space_pos = line.find(' ');
     if (space_pos == std::string::npos || cursor <= space_pos) {
         std::vector<std::string> candidates;

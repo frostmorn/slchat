@@ -9,6 +9,23 @@
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
+static std::vector<std::string> g_sunk;
+static void test_sink(const std::string& l) { g_sunk.push_back(l); }
+static void write_file(const std::string& path, const char* mode, const std::string& text)
+{
+    FILE* f = fopen(path.c_str(), mode);
+    if (f) { fwrite(text.data(), 1, text.size(), f); fclose(f); }
+}
+static long file_size(const std::string& path)
+{
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 ? (long)st.st_size : -1;
+}
+static bool has(const std::vector<std::string>& v, const std::string& s)
+{
+    return std::find(v.begin(), v.end(), s) != v.end();
+}
+
 int main()
 {
     /* md5: RFC 1321 vectors */
@@ -167,47 +184,93 @@ int main()
     CHECK(!item_cands.empty());
     CHECK(item_cands[0] == "Awesome Sword");
 
-    /* Pipe input & output test */
-    Client pipe_cl;
-    pipe_cl.first = "Pipe";
-    pipe_cl.last = "User";
-    pipe_cl.pipe_path = "/tmp/slpipein_Pipe_User";
-    pipe_cl.pipe_out_path = "/tmp/slpipeout_Pipe_User";
+    /* slpipein: a drop box.  Only /where is piped so that nothing is sent to a sim. */
+    {
+        Client pipe_cl = Client();
+        pipe_cl.pipe_path = "/tmp/slpipein_Pipe_User_test";
+        g_output_cb = test_sink;
+        unlink(pipe_cl.pipe_path.c_str());
 
-    // Initialize pipe files
-    FILE* pf = fopen(pipe_cl.pipe_path.c_str(), "w");
-    if (pf) {
-        fprintf(pf, "/where\r\n/help\nlast_line_no_newline");
-        fclose(pf);
+        write_file(pipe_cl.pipe_path, "w", "");
+        client_check_pipe(&pipe_cl);
+        CHECK(g_sunk.size() == 0);
+
+        write_file(pipe_cl.pipe_path, "a", "/where\n/where\r\n\n  \n");   /* 2 commands, blank lines, CRLF */
+        client_check_pipe(&pipe_cl);
+        CHECK(g_sunk.size() == 2);
+        CHECK(file_size(pipe_cl.pipe_path) == 0);                       /* consumed */
+        client_check_pipe(&pipe_cl);
+        CHECK(g_sunk.size() == 2);                                      /* and not replayed */
+
+        /* echo msg > file: the file is rewritten each time, whatever its length was */
+        g_sunk.clear();
+        write_file(pipe_cl.pipe_path, "w", "/where\n");
+        client_check_pipe(&pipe_cl);
+        write_file(pipe_cl.pipe_path, "w", "/where\n");                 /* identical rewrite */
+        client_check_pipe(&pipe_cl);
+        write_file(pipe_cl.pipe_path, "w", "/where\n/where\n/where\n"); /* longer than anything before */
+        client_check_pipe(&pipe_cl);
+        CHECK(g_sunk.size() == 5);
+
+        /* rm + recreate, with or without a reused inode */
+        unlink(pipe_cl.pipe_path.c_str());
+        write_file(pipe_cl.pipe_path, "w", "/where\n");
+        client_check_pipe(&pipe_cl);
+        CHECK(g_sunk.size() == 6);
+
+        /* a line is kept until its newline arrives, or until the writer has been quiet for a while */
+        write_file(pipe_cl.pipe_path, "a", "/whe");
+        client_check_pipe(&pipe_cl);
+        write_file(pipe_cl.pipe_path, "a", "re\n");
+        client_check_pipe(&pipe_cl);
+        CHECK(g_sunk.size() == 7);                                      /* "/where" in two writes */
+        write_file(pipe_cl.pipe_path, "a", "/where");                   /* no newline */
+        client_check_pipe(&pipe_cl);
+        CHECK(g_sunk.size() == 7);
+        pipe_cl.pipe_leftover_at = now_s() - 2.0;
+        client_check_pipe(&pipe_cl);
+        CHECK(g_sunk.size() == 8);
+        client_check_pipe(&pipe_cl);
+        CHECK(g_sunk.size() == 8);
+
+        /* NULs left by a writer that kept its old file offset do not matter */
+        write_file(pipe_cl.pipe_path, "a", std::string("\0\0\0/where\n", 10));
+        client_check_pipe(&pipe_cl);
+        CHECK(g_sunk.size() == 9);
+
+        /* a symlink in /tmp must not be followed by the monitor */
+        unlink(pipe_cl.pipe_path.c_str());
+        std::string victim = "/tmp/slpipein_victim_test";
+        write_file(victim, "w", "/where\n");
+        CHECK(symlink(victim.c_str(), pipe_cl.pipe_path.c_str()) == 0);
+        client_check_pipe(&pipe_cl);
+        CHECK(file_size(victim) == 7);                                  /* untouched */
+        unlink(victim.c_str());
+        unlink(pipe_cl.pipe_path.c_str());
+        g_output_cb = nullptr;
     }
-    FILE* pf_out = fopen(pipe_cl.pipe_out_path.c_str(), "w");
-    if (pf_out) {
-        fclose(pf_out);
+
+    /* completion: "//cmd" completes like "/cmd" and keeps its extra slash */
+    {
+        Client cc = Client();
+        Uuid fid; uuid_parse("aaaaaaaa-0000-0000-0000-000000000001", &fid);
+        cc.friends.push_back({fid, "Alice Liddell", false});
+        std::vector<std::string> one = client_complete(&cc, "/wh", 3);
+        CHECK(has(one, "/where") && has(one, "/whisper"));
+        std::vector<std::string> two = client_complete(&cc, "//wh", 4);
+        CHECK(has(two, "//where") && has(two, "//whisper"));
+        CHECK(two.size() == one.size());
+        bool all_slashed = !two.empty();
+        for (size_t k = 0; k < two.size(); k++) all_slashed = all_slashed && two[k].compare(0, 2, "//") == 0;
+        CHECK(all_slashed);
+        CHECK(client_complete(&cc, "//", 2).size() == client_complete(&cc, "/", 1).size());
+        CHECK(client_complete(&cc, "///wh", 5).empty());
+        CHECK(client_complete(&cc, "/zzz", 4).empty());
+        std::vector<std::string> arg1 = client_complete(&cc, "/im Ali", 7);
+        CHECK(has(arg1, "Alice Liddell"));
+        CHECK(client_complete(&cc, "//im Ali", 8) == arg1);             /* args: no slash added */
+        CHECK(has(client_complete(&cc, "//parcel", 8), "//parcelmedia"));
     }
-
-    struct stat st;
-    if (stat(pipe_cl.pipe_path.c_str(), &st) == 0) {
-        pipe_cl.pipe_exists = true;
-        pipe_cl.pipe_inode = st.st_ino;
-        pipe_cl.pipe_offset = 0;
-    }
-    if (stat(pipe_cl.pipe_out_path.c_str(), &st) == 0) {
-        pipe_cl.pipe_out_exists = true;
-        pipe_cl.pipe_out_inode = st.st_ino;
-        pipe_cl.pipe_out_offset = st.st_size;
-    }
-
-    client_check_pipe(&pipe_cl);
-    CHECK(pipe_cl.pipe_offset > 0);
-
-    // Test output pipe by simulating client output (writing to pipe out)
-    // We verify output file exists and can be written/read
-    FILE* pout_check = fopen(pipe_cl.pipe_out_path.c_str(), "rb");
-    CHECK(pout_check != NULL);
-    if (pout_check) fclose(pout_check);
-
-    unlink(pipe_cl.pipe_path.c_str());
-    unlink(pipe_cl.pipe_out_path.c_str());
 
     printf(fails ? "%d FAILED\n" : "all tests passed\n", fails);
     return fails ? 1 : 0;
