@@ -1,5 +1,9 @@
 /* main.cpp - slchat: text-only Second Life client (login, local chat, IM, teleport) */
 #include "sl.h"
+#include "core.h"
+#include "net.h"
+#include "inv.h"
+#include "cmd.h"
 
 #include <stdio.h>
 #include <stdlib.h>

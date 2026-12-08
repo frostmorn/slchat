@@ -422,22 +422,4 @@ struct Client {
 
 extern void (*g_output_cb)(const std::string& line);
 
-/* client.cpp */
-std::string get_inventory_item_path(const Client* cl, const InventoryItem& item);
-std::string get_inventory_folder_path(const Client* cl, const Uuid& folder_id);
-double now_s();
-bool   client_login(Client* cl, const std::string& uri, const std::string& user,
-                    const std::string& password, const std::string& start,
-                    bool agree_tos, const std::string& mfa_token,
-                    const std::string& mfa_hash, std::string* reason,
-                    std::string* message, std::string* new_mfa_hash);
-void   client_connect(Client* cl);
-void   client_check_pipe(Client* cl);
-void   client_recv(Client* cl, Circuit* c);
-void   client_tick(Client* cl);
-void   client_command(Client* cl, const std::string& line);
-std::vector<std::string> client_complete(Client* cl, const std::string& line, size_t cursor);
-void   client_logout(Client* cl);
-void   client_shutdown(Client* cl);
-
 #endif

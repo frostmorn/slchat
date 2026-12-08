@@ -1,5 +1,9 @@
 /* tests.cpp - unit tests for the protocol helpers (no network needed) */
 #include "sl.h"
+#include "core.h"
+#include "net.h"
+#include "inv.h"
+#include "cmd.h"
 #include <stdio.h>
 #include <string.h>
 #include <algorithm>
