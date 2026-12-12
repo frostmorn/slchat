@@ -6,42 +6,32 @@
 
 ## Architecture & Project Structure
 
-- **`main.cpp`**: Entry point, command-line argument parsing, ncurses UI initialization and main event loop.
-- **`client.cpp`**: Core Second Life client logic, including XML-RPC login, UDP circuit code establishment, packet transmission/reception, ping/ack management, chat routing, and event queues.
-- **`util.cpp`**: Protocol helpers and utility functions:
-  - MD5 hashing (RFC 1321)
-  - Base64 encoding/decoding
-  - UUID parsing, formatting, and XOR operations
-  - Buffer reading/writing primitives (`Buf`, `Rd`) with endianness handling
-  - Zerocode compression and decompression (`zero_encode`, `zero_decode`)
-  - LLSD (Linden Lab Structured Data) XML parser (`llsd_parse`)
-  - XML-RPC response parser (`xmlrpc_parse_response`)
-- **`sl.h`**: Shared type definitions and function declarations (`Buf`, `Rd`, `Uuid`, `Val`, etc.).
-- **`tests.cpp`**: Comprehensive unit test suite covering protocol helpers, parsers, codecs, and cryptographic primitives without network dependencies.
-- **`fake_grid_test.py`**: Python-based mock grid/server test script.
-- **`make.sh`**: Build script (`g++ main.cpp client.cpp util.cpp -I. -lcurl -lncurses -o slchat`).
-- **`useful/`**: Reference files including `message_template.msg` (protocol message definitions) and helper scripts like `msg_template_to header.py`.
+The code is in four layers under `src/`, each only including its own layer and those before it in this list (`make check` enforces it):
+
+- **`src/base/`**: no project dependencies. `util` (time, strings, `~/.slchat` path), `uuid`, `codec` (MD5, base64), `wire` (`Buf`/`Rd` little-endian buffers, zerocode decoding), `xml`, `llsd` (`Val`, LLSD and XML-RPC parsers), `output` (`say_line`, `vlog`, the capture and tee hooks).
+- **`src/proto/`**: the protocol. `message_template.h` (generated, `MSG_*`), `protocol` (flags, chat/IM/asset enums, `asset_type_name`), `circuit` (UDP circuit; `circuit_recv` returns decoded `Message`s), `http` (`curl_multi` requests with a per-request completion callback).
+- **`src/session/`**: one session. `client.h` (`Client` and records), `login`, `send`, `recv` (message handlers), `caps` (seed, event queue, friends, names), `teleport`, `parcel`, `people`, `landmarks`, `inv`.
+- **`src/app/`**: `cmd` (command table, completion), `scripts`, `pipes`, `core` (connect/tick/logout), `ui` (ncurses), `main`.
+- **`tests/unit/`**: unit tests with a small harness (`TEST`, `CHECK`, `TEST_XFAIL`) and a fake simulator (`sim.h`) that drives `client_recv()` over loopback UDP. **`tests/e2e/`**: the real binary against a Python fake grid.
+- **`tools/`**: `message_template.msg` with its converter, `coverage.py`, `check_layers.py`.
 
 ---
 
 ## Build & Test Workflows
 
-### Building the Client
 ```sh
-./make.sh
-```
-*Dependencies:* `libcurl`, `ncurses`, standard C++ compiler (`g++`).
-
-### Running Unit Tests
-Compile and run `tests.cpp`:
-```sh
-g++ tests.cpp util.cpp -I. -o tests && ./tests
+make            # build ./slchat (needs libcurl and ncurses)
+make tests      # unit tests + end-to-end tests
+make unit       # unit tests only; build/unit-tests [-v] [name-substring] runs a subset
+make e2e        # end-to-end tests against the fake grid
+make check      # layer dependency check
+make coverage   # line coverage of src/
+make clean
 ```
 
-### Running the Client
-```sh
-./slchat "Firstname Lastname"
-```
+Run the client with `./slchat "Firstname Lastname"`.
+
+When you change behavior, add or adjust a test next to the code's area (`tests/unit/test_<area>.cpp`); a fix for a known bug turns its `TEST_XFAIL` into a `TEST`.
 
 ---
 
@@ -63,8 +53,8 @@ The directory `rag/viewer` contains the source code of the official Second Life 
 
 ### Mapping and Enumeration Pattern
 For protocol identifiers, asset types, or similar numeric-to-string/string-to-numeric mappings, follow this established pattern:
-1. **Enum Definition**: Define symbolic constants in `sl.h` (e.g., `enum AssetType { AT_TEXTURE = 0, AT_OBJECT = 6, ... }`).
-2. **Global Static Array**: Declare a global static mapping array (e.g., `G_ASSET_TYPES`) pairing enum values with their string representations.
+1. **Enum Definition**: Define symbolic constants in `src/proto/protocol.h` (e.g., `enum AssetType { AT_TEXTURE = 0, AT_OBJECT = 6, ... }`).
+2. **Global Static Array**: Declare a global static mapping array in `protocol.cpp` (e.g., `G_ASSET_TYPES`) pairing enum values with their string representations.
 3. **Dispatcher Routine**: Implement a small dispatcher/lookup function that iterates over the mapping array to resolve values cleanly without bulky `switch` statements.
 
 ### Command Table & Dispatcher Pattern
@@ -83,4 +73,4 @@ For commands with subcommands (e.g., `/lmark add`, `/friend add`), follow the sa
 For tab-completion of command arguments tailored to each command:
 1. **Completion Callback Type**: Define `typedef std::vector<std::string> (*CompleteFn)(Client* cl, const std::string& arg_prefix);`.
 2. **CommandDef Extension**: Include `CompleteFn complete` in `CommandDef` to attach command-specific candidate generators (e.g., `complete_landmark`, `complete_friend`, `complete_inventory_item`).
-3. **Completion Dispatcher**: Implement `client_complete` in `client.cpp` which completes command verbs when before the first space, and dispatches to the matched command's `.complete` callback when completing arguments.
+3. **Completion Dispatcher**: Implement `client_complete` in `src/app/cmd.cpp` which completes command verbs when before the first space, and dispatches to the matched command's `.complete` callback when completing arguments.
