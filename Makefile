@@ -14,6 +14,15 @@ TEST_SRCS := $(wildcard tests/unit/*.cpp)
 
 override CXXFLAGS += -std=c++11 -Wall -Wextra -Wno-unused-parameter -Isrc -MMD -MP
 
+# IPC=1: companion channels (a socket and pipes per script launch), see the Readme.
+IPC ?= 0
+ifeq ($(IPC),1)
+override CXXFLAGS += -DSL_ENABLE_IPC
+endif
+
+# rewritten only when the compiler or its flags change, so that objects built differently never mix
+FLAGS := $(BUILD)/flags
+
 LIB_OBJS  := $(LIB_SRCS:%.cpp=$(BUILD)/%.o)
 APP_OBJS  := $(APP_SRCS:%.cpp=$(BUILD)/%.o)
 TEST_OBJS := $(TEST_SRCS:%.cpp=$(BUILD)/%.o)
@@ -22,7 +31,7 @@ TESTS     := $(BUILD)/unit-tests
 E2E := $(wildcard tests/e2e/test_*.py)
 
 .DEFAULT_GOAL := build
-.PHONY: all build tests unit e2e check coverage clean help
+.PHONY: all build tests unit e2e ipc-test check coverage clean help FORCE
 
 all: build
 
@@ -36,7 +45,11 @@ $(TESTS): $(TEST_OBJS) $(LIB_OBJS)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ -lcurl $(LDLIBS) -o $@
 
 # (the directory is made here rather than as a prerequisite: `build` is also a target name)
-$(BUILD)/%.o: %.cpp
+$(FLAGS): FORCE
+	@mkdir -p $(@D)
+	@echo '$(CXX) $(CXXFLAGS)' | cmp -s - $@ || echo '$(CXX) $(CXXFLAGS)' > $@
+
+$(BUILD)/%.o: %.cpp $(FLAGS)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -51,6 +64,11 @@ e2e: $(BIN)
 	    echo "== $$t"; \
 	    SLCHAT=./$(BIN) PYTHONDONTWRITEBYTECODE=1 python3 $$t -q; \
 	done
+
+# Companion channels against a minimal fake grid (needs IPC=1; works without the tests/ directory).
+ipc-test:
+	$(MAKE) IPC=1 build
+	SLCHAT=./$(BIN) PYTHONDONTWRITEBYTECODE=1 python3 tools/ipc_test.py
 
 # The layers (base < proto < session < app) may only include downwards.
 check:
@@ -71,9 +89,10 @@ help:
 	@echo "make tests     run unit tests and end-to-end tests"
 	@echo "make unit      run unit tests only (no network, no grid)"
 	@echo "make e2e       run end-to-end tests (fake grid) against ./$(BIN)"
+	@echo "make ipc-test  build with IPC=1 and run tools/ipc_test.py"
 	@echo "make check     check that the source layers only depend downwards"
 	@echo "make coverage  line coverage of the sources by all tests"
 	@echo "make clean     remove build products"
-	@echo "variables: CXX, CXXFLAGS (default -O2), e.g. make CXXFLAGS='-O0 -g'"
+	@echo "variables: IPC=1 (companion channels), CXX, CXXFLAGS (default -O2), e.g. make CXXFLAGS='-O0 -g'"
 
 -include $(LIB_OBJS:.o=.d) $(APP_OBJS:.o=.d) $(TEST_OBJS:.o=.d)

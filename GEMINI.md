@@ -8,10 +8,10 @@
 
 The code is in four layers under `src/`, each only including its own layer and those before it in this list (`make check` enforces it):
 
-- **`src/base/`**: no project dependencies. `util` (time, strings, `~/.slchat` path), `uuid`, `codec` (MD5, base64), `wire` (`Buf`/`Rd` little-endian buffers, zerocode decoding), `xml`, `llsd` (`Val`, LLSD and XML-RPC parsers), `output` (`say_line`, `vlog`, the capture and tee hooks).
-- **`src/proto/`**: the protocol. `message_template.h` (generated, `MSG_*`), `protocol` (flags, chat/IM/asset enums, `asset_type_name`), `circuit` (UDP circuit; `circuit_recv` returns decoded `Message`s), `http` (`curl_multi` requests with a per-request completion callback).
-- **`src/session/`**: one session. `client.h` (`Client` and records), `login`, `send`, `recv` (message handlers), `caps` (seed, event queue, friends, names), `teleport`, `parcel`, `people`, `landmarks`, `inv`.
-- **`src/app/`**: `cmd` (command table, completion), `scripts`, `pipes`, `core` (connect/tick/logout), `ui` (ncurses), `main`.
+- **`src/base/`**: no project dependencies. `util` (time, strings, `~/.slchat` path), `uuid`, `codec` (MD5, base64), `wire` (`Buf`/`Rd` little-endian buffers, zerocode decoding), `xml`, `llsd` (`Val`, LLSD and XML-RPC parsers, LLSD writer), `json`, `output` (`say_line`, `vlog`, the capture and tee hooks).
+- **`src/proto/`**: the protocol. `message_template.h` (generated, `MSG_*`), `protocol` (flags, chat/IM/asset enums, `asset_type_name`), `circuit` (UDP circuit; `circuit_recv` returns decoded `Message`s), `http` (`curl_multi` requests with a per-request completion callback), `ipc` (companion FIFOs and Unix socket; transport only).
+- **`src/session/`**: one session. `client.h` (`Client` and records), `login`, `send`, `recv` (message handlers), `caps` (seed, event queue, friends, names), `teleport`, `parcel`, `people`, `landmarks`, `inv`, `events` (structured events through the `Client::on_event` hook).
+- **`src/app/`**: `cmd` (command table, completion), `aliases`, `scripts`, `pipes`, `ipc` (companion channels), `core` (connect/tick/logout), `ui` (ncurses), `main`.
 - **`tests/unit/`**: unit tests with a small harness (`TEST`, `CHECK`, `TEST_XFAIL`) and a fake simulator (`sim.h`) that drives `client_recv()` over loopback UDP. **`tests/e2e/`**: the real binary against a Python fake grid.
 - **`tools/`**: `message_template.msg` with its converter, `coverage.py`, `check_layers.py`.
 
@@ -24,6 +24,8 @@ make            # build ./slchat (needs libcurl and ncurses)
 make tests      # unit tests + end-to-end tests
 make unit       # unit tests only; build/unit-tests [-v] [name-substring] runs a subset
 make e2e        # end-to-end tests against the fake grid
+make IPC=1      # build with companion channels (-DSL_ENABLE_IPC)
+make ipc-test   # end-to-end test of the channels (tools/ipc_test.py)
 make check      # layer dependency check
 make coverage   # line coverage of src/
 make clean

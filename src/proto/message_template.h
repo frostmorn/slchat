@@ -5,7 +5,7 @@
 #define MK_HIGH(n)  (0x00000u | (n))
 #define MK_MED(n)   (0x10000u | (n))
 #define MK_LOW(n)   (0x20000u | (n))
-#define MK_FIXED(n) (0x30000u | (n))
+#define MK_FIXED(n) (0x30000u | ((n) & 0xFFu))   /* the template spells it 0xFFFFFFxx */
 
 enum {
 

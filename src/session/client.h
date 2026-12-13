@@ -9,6 +9,8 @@
 #include "proto/circuit.h"
 #include "proto/http.h"
 
+#include <deque>
+#include <list>
 #include <map>
 #include <set>
 #include <stdint.h>
@@ -56,6 +58,19 @@ struct RunningScript {
     bool        term_sent = false;   /* SIGTERM already sent: the next kill is SIGKILL */
 };
 
+#ifdef SL_ENABLE_IPC
+/* one capability request made on a companion's behalf (caps) */
+struct CapCall {
+    HttpReq     req = HttpReq();
+    uint32_t    token = 0;              /* the caller's, handed back with the answer */
+    std::string cap;
+};
+struct Client;
+struct Val;
+typedef void (*EventHook)(Client* cl, const Val& event);
+struct IpcHub;                          /* app/ipc's state */
+#endif
+
 /* friends list order: online first, then by name */
 struct FriendCompare {
     bool operator()(const Friend& a, const Friend& b) const {
@@ -99,6 +114,11 @@ struct Client {
     double      next_agent_update = 0;
     double      next_resend = 0;
 
+    /* capabilities a companion may use through us, by name; they belong to the current region (caps) */
+    std::map<std::string, std::string> voice_caps;
+
+    bool        in_world = false;              /* the first AgentMovementComplete has arrived (recv) */
+
     /* teleport (teleport) */
     TpState     tp = TP_IDLE;
     double      tp_deadline = 0;
@@ -132,6 +152,23 @@ struct Client {
     double      pipe_leftover_at = 0;
     bool        pipe_warned = false;
     std::string pipe_out_path;          /* pipe output monitor: everything said is appended here */
+    std::deque<std::string> pipe_pending;   /* read but not yet run: a teleport holds them back */
+
+    /* /alias name -> expansion (aliases) */
+    std::map<std::string, std::string> aliases;
+    int         alias_depth = 0;
+
+    /* ~/.slchat/onload (core) */
+    bool        onload_read = false;
+    std::deque<std::string> onload_pending;
+
+#ifdef SL_ENABLE_IPC
+    /* companion channels: who listens to session events, and the requests made for them */
+    EventHook   on_event = nullptr;
+    std::list<CapCall> cap_calls;              /* (caps) */
+    IpcHub*     ipc = nullptr;                 /* (ipc) */
+    int         in_command = 0;                /* > 0 while a slash command runs (cmd) */
+#endif
 
     /* pending /parcelmedia request (parcel_report_seq 0 = none) (parcel) */
     int32_t     parcel_seq = 0;                 /* last ParcelPropertiesRequest SequenceID we used */

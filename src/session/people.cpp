@@ -2,6 +2,7 @@
 
 #include "base/util.h"
 #include "session/caps.h"
+#include "session/events.h"
 
 #include <algorithm>
 #include <ctype.h>
@@ -103,14 +104,14 @@ void friends_notify(Client* cl, Rd* r, bool online)
         if (f && f->online != online) {
             f->online = online;
             say_line("* %s %s", clean(f->name).c_str(), online ? "came online" : "went offline");
+            event_friend(cl, id, f->name, online);
         }
     }
 }
 
 void save_friends(Client* cl)
 {
-    std::string path = config_path("slchat_friends.txt");
-    FILE* f = fopen(path.c_str(), "w");
+    FILE* f = config_open_write("slchat_friends.txt");
     if (!f) return;
     for (size_t i = 0; i < cl->friends.size(); i++) {
         fprintf(f, "%s %d %s\n", uuid_str(cl->friends[i].id).c_str(), cl->friends[i].online ? 1 : 0, cl->friends[i].name.c_str());

@@ -10,6 +10,10 @@
 #include <stdio.h>
 #include <string.h>
 
+/* the capabilities a voice companion signals with */
+static const char* const G_VOICE_CAPS[] = {
+    "ParcelVoiceInfoRequest", "ProvisionVoiceAccountRequest", "VoiceSignalingRequest" };
+
 /* the completion handlers, started by the requests below */
 static void on_seed(Client* cl, long status, const std::string& resp);
 static void on_friends(Client* cl, long status, const std::string& resp);
@@ -20,7 +24,7 @@ void seed_fetch(Client* cl, const std::string& url)
 {
     if (url.empty()) return;
     http_start(&cl->http, &cl->seed, "SEED", http_status_cb<Client, on_seed>, url,
-               "<llsd><array><string>EventQueueGet</string><string>Friends</string><string>BuddyList</string><string>GetFriendList</string><string>MapAgentFriends</string><string>AvatarNameLookup</string><string>GetDisplayNames</string><string>FetchInventoryDescendents</string><string>FetchInventoryDescendents2</string><string>FetchInventory</string><string>FetchInventory2</string></array></llsd>", 30);
+               "<llsd><array><string>EventQueueGet</string><string>Friends</string><string>BuddyList</string><string>GetFriendList</string><string>MapAgentFriends</string><string>AvatarNameLookup</string><string>GetDisplayNames</string><string>FetchInventoryDescendents</string><string>FetchInventoryDescendents2</string><string>FetchInventory</string><string>FetchInventory2</string><string>ParcelVoiceInfoRequest</string><string>ProvisionVoiceAccountRequest</string><string>VoiceSignalingRequest</string></array></llsd>", 30);
 }
 void friends_fetch(Client* cl, const std::string& url)
 {
@@ -200,6 +204,11 @@ static void on_seed(Client* cl, long status, const std::string& resp)
     Val v;
     bool ok = false;
     if (status == 200 && llsd_parse(resp, &v)) {
+        cl->voice_caps.clear();
+        for (size_t i = 0; i < sizeof G_VOICE_CAPS / sizeof G_VOICE_CAPS[0]; i++) {
+            std::string cap_url = val_str(val_get(&v, G_VOICE_CAPS[i]));
+            if (!cap_url.empty()) cl->voice_caps[G_VOICE_CAPS[i]] = cap_url;
+        }
         std::string url = val_str(val_get(&v, "EventQueueGet"));
         if (!url.empty()) {
             cl->eq_url = url;
@@ -276,3 +285,53 @@ static void on_eq(Client* cl, CURLcode rc, long status, const std::string& resp)
     }
     cl->eq_retry_at = now_s() + 2.0;
 }
+
+#ifdef SL_ENABLE_IPC
+static const size_t MAX_CAP_CALLS = 16;
+
+static void on_cap(void* ctx, const HttpResult& r)
+{
+    Client* cl = (Client*)ctx;
+    for (std::list<CapCall>::iterator it = cl->cap_calls.begin(); it != cl->cap_calls.end(); ++it) {
+        if (&it->req != r.req) continue;
+        Val e = val_map();
+        val_put(&e, "type", val_of_str("cap_result"));
+        val_put(&e, "token", val_of_int(it->token));
+        val_put(&e, "cap", val_of_str(it->cap));
+        val_put(&e, "status", val_of_int(r.ok_status()));
+        Val body;
+        if (r.rc != CURLE_OK)                 val_put(&e, "error", val_of_str(curl_easy_strerror(r.rc)));
+        else if (llsd_parse(r.body, &body))   val_put(&e, "body", body);
+        else                                  val_put(&e, "raw", val_of_str(r.body));
+        cl->cap_calls.erase(it);
+        if (cl->on_event) cl->on_event(cl, e);
+        return;
+    }
+}
+
+bool cap_call(Client* cl, const std::string& cap, const std::string& llsd_body, uint32_t token,
+              std::string* error)
+{
+    std::map<std::string, std::string>::const_iterator url = cl->voice_caps.find(cap);
+    if (url == cl->voice_caps.end()) { *error = "capability not available in this region"; return false; }
+    if (cl->cap_calls.size() >= MAX_CAP_CALLS) { *error = "too many requests in flight"; return false; }
+    cl->cap_calls.push_back(CapCall());
+    CapCall& c = cl->cap_calls.back();          /* a list: the HttpReq does not move */
+    c.token = token;
+    c.cap = cap;
+    http_start(&cl->http, &c.req, "CAP", on_cap, url->second, llsd_body, 30);
+    if (!c.req.active) {
+        cl->cap_calls.pop_back();
+        *error = "could not start the request";
+        return false;
+    }
+    return true;
+}
+
+void cap_cancel_all(Client* cl)
+{
+    for (std::list<CapCall>::iterator it = cl->cap_calls.begin(); it != cl->cap_calls.end(); ++it)
+        http_cancel(&cl->http, &it->req);
+    cl->cap_calls.clear();
+}
+#endif

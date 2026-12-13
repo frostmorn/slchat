@@ -7,8 +7,7 @@
 
 void save_landmarks(Client* cl)
 {
-    std::string path = config_path("slchat_landmarks.txt");
-    FILE* f = fopen(path.c_str(), "w");
+    FILE* f = config_open_write("slchat_landmarks.txt");
     if (!f) return;
     for (size_t i = 0; i < cl->landmarks.size(); i++) {
         fprintf(f, "%s | %s\n", cl->landmarks[i].name.c_str(), cl->landmarks[i].location.c_str());

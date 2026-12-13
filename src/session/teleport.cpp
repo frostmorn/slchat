@@ -102,6 +102,7 @@ void tp_connect_new_sim(Client* cl, const struct sockaddr_in& peer, const std::s
     cl->nxt.verbose = cl->verbose;
 
     http_cancel(&cl->http, &cl->seed);
+    cl->voice_caps.clear();                             /* they belong to the region we leave */
     cl->eq_url.clear();                                 /* old sim's queue is dead */
     http_cancel(&cl->http, &cl->eq);
 

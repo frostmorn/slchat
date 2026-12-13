@@ -1,11 +1,13 @@
 #include "base/util.h"
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
+#include <unistd.h>
 
 double now_s()
 {
@@ -104,20 +106,84 @@ std::string config_path(const std::string& filename) {
     std::string dir = home ? std::string(home) + "/.slchat" : ".slchat";
     struct stat st;
     if (stat(dir.c_str(), &st) != 0) {
-        mkdir(dir.c_str(), 0755);
+        mkdir(dir.c_str(), 0700);
+    } else if (S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 077) != 0) {
+        chmod(dir.c_str(), 0700);                       /* made by an older version */
     }
     return dir + "/" + filename;
+}
+
+FILE* config_open_write(const std::string& filename)
+{
+    int fd = open(config_path(filename).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return NULL;
+    fchmod(fd, 0600);
+    FILE* f = fdopen(fd, "w");
+    if (!f) close(fd);
+    return f;
 }
 
 bool config_read_lines(const std::string& filename, std::vector<std::string>* lines)
 {
     FILE* f = fopen(config_path(filename).c_str(), "r");
     if (!f) return false;
-    char buf[1024];
-    while (fgets(buf, sizeof buf, f)) {
+    char* buf = NULL;                                   /* whole lines, however long: a split line */
+    size_t cap = 0;                                     /* would turn the tail of a command into chat */
+    while (getline(&buf, &cap, f) >= 0) {
         std::string line = trim(buf);
         if (!line.empty() && line[0] != '#') lines->push_back(line);
     }
+    free(buf);
     fclose(f);
     return true;
+}
+
+void take_lines(const std::string& data, std::string* partial, double* partial_at, double now,
+                double idle, std::vector<std::string>* lines)
+{
+    if (!data.empty()) {
+        std::string chunk = *partial + data;
+        partial->clear();
+        size_t pos = 0;
+        for (;;) {
+            size_t nl = chunk.find('\n', pos);
+            if (nl == std::string::npos) { *partial = chunk.substr(pos); break; }
+            std::string line = chunk.substr(pos, nl - pos);
+            if (!line.empty() && line[line.size() - 1] == '\r') line.resize(line.size() - 1);
+            lines->push_back(line);
+            pos = nl + 1;
+        }
+        *partial_at = now;
+    } else if (!partial->empty() && now - *partial_at >= idle) {
+        std::string line = *partial;
+        partial->clear();
+        if (!line.empty() && line[line.size() - 1] == '\r') line.resize(line.size() - 1);
+        lines->push_back(line);
+    }
+}
+
+std::string random_hex(size_t bytes)
+{
+    std::vector<unsigned char> raw(bytes, 0);
+    FILE* f = fopen("/dev/urandom", "rb");
+    size_t got = f ? fread(raw.data(), 1, bytes, f) : 0;
+    if (f) fclose(f);
+    if (got != bytes) {                                 /* no urandom: unique enough, not secret */
+        unsigned long x = (unsigned long)(now_s() * 1e9) ^ ((unsigned long)getpid() << 16);
+        for (size_t i = got; i < bytes; i++) { x = x * 1103515245u + 12345u; raw[i] = (unsigned char)(x >> 16); }
+    }
+    static const char hex[] = "0123456789abcdef";
+    std::string out;
+    for (size_t i = 0; i < bytes; i++) { out += hex[raw[i] >> 4]; out += hex[raw[i] & 15]; }
+    return out;
+}
+
+std::string file_name_part(const std::string& s, size_t max)
+{
+    std::string o = s.substr(0, max);
+    for (size_t i = 0; i < o.size(); i++) {
+        unsigned char c = (unsigned char)o[i];
+        if (!(c < 128 && (isalnum(c) || c == '-' || c == '_'))) o[i] = '_';
+    }
+    return o;
 }

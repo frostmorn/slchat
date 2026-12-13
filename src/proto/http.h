@@ -14,7 +14,10 @@ struct Http {
     void*  ctx;                        /* handed to every callback */
 };
 
+struct HttpReq;
+
 struct HttpResult {
+    const HttpReq* req;                /* which request this answers (already released) */
     CURLcode    rc;                    /* the transport's verdict: CURLE_OK, a timeout, ... */
     long        status;                /* HTTP status as curl saw it (0 if nothing arrived) */
     std::string body;

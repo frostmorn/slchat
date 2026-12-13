@@ -17,6 +17,8 @@ The project aims to keep the client lightweight and self-contained rather than r
 - Parcel media URL lookup.
 - Command and argument tab completion, input history, and scrollback.
 - File-based input/output pipes for external scripts and tools.
+- Command aliases and an onload file of commands to run after login.
+- Optional companion channels (`make IPC=1`): a Unix socket and named pipes for every script launch.
 
 ## Requirements
 
@@ -41,6 +43,8 @@ make
 ```
 
 This produces the `slchat` executable in the current directory (objects go to `build/`) and links against `libcurl` and `ncurses`. `make help` lists the other targets; `make clean` removes everything that was built. The compiler flags can be overridden, for example `make CXXFLAGS='-O0 -g'`.
+
+`make IPC=1` builds with the [companion channels](#companion-channels-ipc1). Switching `IPC` or the flags rebuilds everything, so give it on every `make` invocation that should keep it.
 
 ## Run
 
@@ -146,6 +150,19 @@ Prefix a command with `//` to send its output to local chat instead of displayin
 | `/attach NAME` | Attach an inventory object by name or full path. |
 | `/detach NAME` | Detach an object by name or full path. |
 
+### Aliases and onload
+
+| Command | Description |
+|---|---|
+| `/alias` | List aliases. |
+| `/alias NAME` | Show one. |
+| `/alias NAME EXPANSION` | Define `/NAME`. The expansion is a command or a chat line; what follows `/NAME` is appended to it. |
+| `/unalias NAME` | Remove one. |
+
+Built-in commands cannot be redefined. Aliases may use other aliases, up to eight deep.
+
+`~/.slchat/onload` (or `onload.txt` if there is none) holds commands and chat lines, one per line, which run once after you arrive in the world. Blank lines and lines starting with `#` are skipped. A teleport in the file holds the following lines back until it is over. The file does not wait for the inventory to load, so `/attach` in it may not find its item yet.
+
 ### Region information and session
 
 | Command | Description |
@@ -167,18 +184,86 @@ For example:
 printf '%s\n' 'Hello from a script' '/where' > /tmp/slpipein_First_Last
 ```
 
-Consecutive plain-text input lines are grouped into a multi-line chat message. Lines beginning with `/` are processed as commands. Input is checked during the normal client loop and is deferred while a teleport is in progress. An unfinished line is flushed after a short idle period, so writers may send data in chunks.
+Consecutive plain-text input lines are grouped into a multi-line chat message. Lines beginning with `/` are processed as commands. Input is checked during the normal client loop and is deferred while a teleport is in progress, including the lines that follow a `/tp` in the same write. An unfinished line is flushed after a short idle period, so writers may send data in chunks.
 
-The pipe files are created with owner-only permissions where supported by the filesystem. Treat the output file as private: it can contain incoming IMs and other chat content. The input file is a drop box, not a durable queue; data is consumed and the file is truncated. External writers should serialize access and avoid writing while the client is consuming it.
+The pipe files are created with owner-only permissions, and a file at either path that belongs to another user is refused. Treat the output file as private: it can contain incoming IMs and other chat content. The input file is a drop box, not a durable queue; data is consumed and the file is truncated. External writers should serialize access and avoid writing while the client is consuming it.
+
+These two files are shared by everything that uses them. For channels that do not interfere, see below.
+
+## Companion channels (`IPC=1`)
+
+A channel is two named pipes and a Unix domain socket:
+
+| Path | Direction |
+|---|---|
+| `/tmp/slpipein_[Script_]Avatar_<random>` | FIFO, companion to client: chat lines and slash-commands. |
+| `/tmp/slpipeout_[Script_]Avatar_<random>` | FIFO, client to companion: displayed lines. |
+| `/tmp/slsocket_[Script_]Avatar_<random>` | Socket, both directions, one JSON object per line. |
+
+**Every `/script` launch gets a channel of its own**, also when the same script runs twice. There is also one general channel (without `Script_`) for programs you start yourself; its paths are printed at login and listed by `/ipc`.
+
+- Each channel has its own input queue, current inventory folder (`/cd`) and crowd list (`/tpcrowdnext`). The avatar itself, `/r` and teleports are shared by all.
+- The output of a command goes to the channel that issued it, to the screen and to `slpipeout_First_Last`. Output of commands you type goes to no channel. Everything else (chat, IMs, notices) goes to all channels.
+- A channel is removed when its script's main process exits. What the script sent just before is still run.
+- Everything is owner-only (0600) and removed on `/quit`, Ctrl+C, SIGTERM and SIGHUP. A second Ctrl+C or a crash leaves the files in `/tmp`.
+- On Linux a script gets SIGTERM if the client dies unexpectedly.
+
+Scripts find their channel in `SL_PIPE_IN`, `SL_PIPE_OUT` and `SL_SOCKET`; they also get `SL_AVATAR_NAME`, `SL_AGENT_ID`, `SL_SESSION_ID` and `SL_CAPABILITIES_URI` (the region at launch; `state` frames carry the current one).
+
+`SL_PIPE_OUT` is a pipe here, not a log file. Read it as a stream (`cat`, `while read -r line`); `tail -f` shows nothing and it cannot be re-read. Use one reader. If nobody reads, the oldest queued lines are dropped.
+
+```bash
+#!/usr/bin/env bash
+# ~/.slchat/scripts/pong: answer IMs that say "ping"
+while read -r line; do
+    case "$line" in
+        "[IM] "*": ping") echo "/r pong" > "$SL_PIPE_IN" ;;
+    esac
+done < "$SL_PIPE_OUT"
+```
+
+### Socket protocol
+
+The client sends:
+
+| `type` | Fields |
+|---|---|
+| `hello` | `protocol` (1), `avatar`, `agent_id`, `channel`. Sent on connect, followed by `state` and `avatars`. |
+| `state` | `region`, `pos`, `in_world`, `teleport` (`idle`, `lookup`, `requested`, `arriving`), `capabilities_uri`, `capabilities`. Sent on change. |
+| `avatars` | `avatars`: `id`, `name`, `pos` of the others in the region. Sent on change. |
+| `chat` | `from`, `from_id`, `source`, `volume`, `text`. |
+| `im` | `from`, `from_id`, `kind` (`message`, `teleport_offer`, `teleport_request`, `object`, `notice`, `friend_request`, `group`), `text`. |
+| `friend` | `id`, `name`, `online`. |
+| `output` | `text`: the same lines as on `SL_PIPE_OUT`. |
+| `done` | `id` of a `command` that has run. |
+| `cap_result` | `id`, `cap`, `status`, and `body` (or `raw`, or `error`). |
+| `command` | `text` typed by the user with `/ipc send <pid\|general> <text>`. Its meaning is up to the companion. |
+| `shutdown` | `reason`: the client is leaving. |
+| `error`, `dropped` | A frame was not understood; `count` frames were discarded because you read too slowly. |
+
+The companion sends:
+
+| `type` | Fields |
+|---|---|
+| `command` | `text` (as if typed), optional `id`. |
+| `status` | `state`, `text`. Shown when it changes. |
+| `peers` | `peers`: objects with `id`, `name`, `state`. The full list each time; shown by `/ipc`. |
+| `cap` | `cap`, `id`, and `body` (JSON, sent as LLSD) or `llsd` (a raw LLSD document). |
+
+`cap` requests are limited to `ParcelVoiceInfoRequest`, `ProvisionVoiceAccountRequest` and `VoiceSignalingRequest`. The client only relays the signalling; it does no voice or audio itself.
+
+A process connected to a socket can do anything you can type, so treat access to these paths like access to your session.
 
 ## Local data
 
-The client stores its friend list and saved landmarks under `~/.slchat/`:
+The client keeps its data under `~/.slchat/` (owner-only):
 
 - `slchat_friends.txt`
 - `slchat_landmarks.txt`
+- `slchat_aliases.txt`
+- `onload` / `onload.txt` (written by you)
 
-These files are loaded at startup and updated as friend/landmark data changes. They are plain-text files and can be backed up or edited manually.
+These files are loaded at startup, and the first three are updated as their data changes. They are plain-text files and can be backed up or edited manually.
 
 ## Tests
 
@@ -187,6 +272,7 @@ These files are loaded at startup and updated as friend/landmark data changes. T
 | `make tests` | Everything below except `check` and `coverage`. |
 | `make unit` | The unit tests (`tests/unit/`). They need no network and no `ncurses`. Most drive the real client code through a fake simulator: a loopback UDP socket that feeds packets to the client and decodes what it sends back. `build/unit-tests [-v] [name]` runs them directly, or only those whose name contains `name`. |
 | `make e2e` | The end-to-end tests (`tests/e2e/`): the real `slchat` binary against a fake grid written in Python (login, circuits, capabilities, teleports, chat, scripts). |
+| `make ipc-test` | Builds with `IPC=1` and runs `tools/ipc_test.py`: the companion channels against a minimal fake grid. It does not need `tests/`. |
 | `make check` | Checks that the source layers only depend downwards (see below). |
 | `make coverage` | Line coverage of `src/` by all the tests. |
 
@@ -200,26 +286,30 @@ The sources are in four layers under `src/`, listed here from the bottom up. A f
 
 | Layer | File | Responsibility |
 |---|---|---|
-| `base/` | `util` | Time and string helpers, the `~/.slchat` path. |
+| `base/` | `util` | Time and string helpers, line splitting, the `~/.slchat` path. |
 | | `uuid`, `codec`, `wire` | UUIDs, md5 and base64, little-endian message bodies and zerocoding. |
-| | `xml`, `llsd` | A small XML parser; LLSD and XML-RPC values and parsers. |
+| | `xml`, `llsd`, `json` | A small XML parser; LLSD and XML-RPC values and parsers, the LLSD writer; JSON. |
 | | `output` | `say_line()`: everything the client says goes through it (screen, `//` capture, pipe log). |
 | `proto/` | `message_template.h` | Message IDs and names (generated by `tools/msg_template_to_header.py`). |
 | | `protocol` | Packet flags, chat types, IM dialogs, asset types. |
 | | `circuit` | One UDP circuit: sequence numbers, acknowledgements, resends, packet framing. It does not know what a message means. |
 | | `http` | Asynchronous requests on one `curl_multi` with a completion callback per request; the blocking login POST. |
+| | `ipc` | One companion channel: FIFOs, Unix socket, line framing, bounded queues (`IPC=1`). |
 | `session/` | `client.h` | The state of a session (`Client`) and its record types. |
 | | `login` | XML-RPC login. |
 | | `send`, `recv` | Messages to the sim; reading a circuit and acting on each message. |
-| | `caps` | Seed capability, event queue, friends and display-name capabilities. |
+| | `events` | Chat, IMs and friend presence as structured data (`IPC=1`). |
+| | `caps` | Seed capability, event queue, friends, display-name and voice capabilities. |
 | | `teleport`, `parcel` | The teleport state machine; `/parcelmedia`. |
 | | `people`, `landmarks`, `inv` | Known names, friends, region avatars and crowds; saved landmarks; the inventory crawl and path lookup. |
 | `app/` | `cmd` | Slash commands, argument parsing, tab completion. |
 | | `scripts`, `pipes` | `/script` background jobs; the `slpipein`/`slpipeout` drop boxes. |
+| | `aliases` | `/alias`. |
+| | `ipc` | Companion channels: routing, the socket protocol, `/ipc` (`IPC=1`). |
 | | `core` | Session lifecycle: connect, tick, logout, shutdown. |
 | | `ui`, `main` | The `ncurses` interface; options, login, and the main loop. |
 
-Other directories: `tests/unit/`, `tests/e2e/`, and `tools/` (the message template and its converter, `coverage.py`, `check_layers.py`).
+Other directories: `tests/unit/`, `tests/e2e/`, and `tools/` (the message template and its converter, `coverage.py`, `check_layers.py`, `ipc_test.py`).
 
 ## Scope and limitations
 

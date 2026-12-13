@@ -61,6 +61,21 @@ static std::string val_dump(const Val* v)
     return "?";
 }
 
+/* For the verbose log: the text with the value of XML-RPC member `key` blanked out. */
+static std::string redact(std::string s, const char* key)
+{
+    std::string tag = std::string("<name>") + key + "</name>";
+    for (size_t at = s.find(tag); at != std::string::npos; at = s.find(tag, at + tag.size())) {
+        size_t a = s.find("<value>", at);
+        if (a == std::string::npos) break;
+        a += 7;
+        size_t b = s.find("</value>", a);
+        if (b == std::string::npos) { s.erase(a); break; }
+        s.replace(a, b - a, "<string>(redacted)</string>");
+    }
+    return s;
+}
+
 bool client_login(Client* cl, const std::string& uri, const std::string& user,
                   const std::string& password, const std::string& start,
                   bool agree_tos, const std::string& mfa_token,
@@ -105,7 +120,8 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
     body += "</struct></value></param></params></methodCall>";
 
     if (cl->verbose) {
-        printf("[v] HTTP OUT [login] URL: %s\nBODY:\n%s\n", uri.c_str(), body.c_str());
+        printf("[v] HTTP OUT [login] URL: %s\nBODY:\n%s\n", uri.c_str(),
+               redact(redact(redact(body, "passwd"), "token"), "mfa_hash").c_str());
         fflush(stdout);
     }
 
@@ -115,7 +131,8 @@ bool client_login(Client* cl, const std::string& uri, const std::string& user,
     if (rc == CURLE_FAILED_INIT) { *reason = "internal"; *message = "curl init failed"; return false; }
 
     if (cl->verbose) {
-        printf("[v] HTTP IN [login] status: %ld (curl: %d)\nRESP:\n%s\n", status, (int)rc, resp.c_str());
+        printf("[v] HTTP IN [login] status: %ld (curl: %d)\nRESP:\n%s\n", status, (int)rc,
+               redact(resp, "mfa_hash").c_str());
         fflush(stdout);
     }
 

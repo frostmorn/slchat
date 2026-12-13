@@ -19,6 +19,10 @@ static void on_sigint(int)
     g_sigint = 1;
 }
 
+#ifdef SL_ENABLE_IPC
+static void on_term(int) { g_sigint = 1; }
+#endif
+
 static bool read_secret(const char* prompt, std::string* out)
 {
     fputs(prompt, stderr);
@@ -124,6 +128,11 @@ int main(int argc, char** argv)
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_sigint);
+#ifdef SL_ENABLE_IPC
+    /* log out and unlink our sockets and pipes on these too (unless nohup already ignores one) */
+    if (signal(SIGTERM, on_term) == SIG_IGN) signal(SIGTERM, SIG_IGN);
+    if (signal(SIGHUP, on_term) == SIG_IGN) signal(SIGHUP, SIG_IGN);
+#endif
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
     Client* cl = new Client();

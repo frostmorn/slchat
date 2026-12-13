@@ -3,6 +3,7 @@
 #include "base/codec.h"
 #include "base/xml.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -172,4 +173,57 @@ Uuid val_uuid(const Val* m, const char* key)
     Uuid u = uuid_zero();
     val_get_uuid(m, key, &u);
     return u;
+}
+
+Val val_map()                        { Val v; v.t = Val::MAP; return v; }
+Val val_array()                      { Val v; v.t = Val::ARR; return v; }
+Val val_of_str(const std::string& s) { Val v; v.t = Val::STR;  v.s = s; return v; }
+Val val_of_int(int64_t i)            { Val v; v.t = Val::INT;  v.i = i; return v; }
+Val val_of_real(double r)            { Val v; v.t = Val::REAL; v.r = r; return v; }
+Val val_of_bool(bool b)              { Val v; v.t = Val::BOOL; v.b = b; return v; }
+void val_put(Val* map, const std::string& key, const Val& v) { map->keys.push_back(key); map->vals.push_back(v); }
+void val_push(Val* array, const Val& v)                      { array->vals.push_back(v); }
+
+/* escaped for XML; the control bytes XML 1.0 cannot carry at all become '?' */
+static std::string llsd_text(const std::string& s)
+{
+    std::string o = s;
+    for (size_t i = 0; i < o.size(); i++) {
+        unsigned char c = (unsigned char)o[i];
+        if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') o[i] = '?';
+    }
+    return xml_escape(o);
+}
+
+static void llsd_write_node(const Val& v, std::string* o)
+{
+    char t[64];
+    switch (v.t) {
+    case Val::UNDEF: *o += "<undef />"; break;
+    case Val::BOOL:  *o += v.b ? "<boolean>1</boolean>" : "<boolean>0</boolean>"; break;
+    case Val::INT:   snprintf(t, sizeof t, "<integer>%lld</integer>", (long long)v.i); *o += t; break;
+    case Val::REAL:  snprintf(t, sizeof t, "<real>%.17g</real>", v.r); *o += t; break;
+    case Val::STR:   *o += "<string>" + llsd_text(v.s) + "</string>"; break;
+    case Val::BIN:   *o += "<binary>" + b64_encode(v.s) + "</binary>"; break;
+    case Val::ARR:
+        *o += "<array>";
+        for (size_t i = 0; i < v.vals.size(); i++) llsd_write_node(v.vals[i], o);
+        *o += "</array>";
+        break;
+    case Val::MAP:
+        *o += "<map>";
+        for (size_t i = 0; i < v.keys.size() && i < v.vals.size(); i++) {
+            *o += "<key>" + llsd_text(v.keys[i]) + "</key>";
+            llsd_write_node(v.vals[i], o);
+        }
+        *o += "</map>";
+        break;
+    }
+}
+
+std::string llsd_write(const Val& v)
+{
+    std::string o = "<llsd>";
+    llsd_write_node(v, &o);
+    return o + "</llsd>";
 }

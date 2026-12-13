@@ -83,3 +83,20 @@ std::string b64_decode(const std::string& s)
     }
     return out;
 }
+
+std::string b64_encode(const std::string& s)
+{
+    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0; i < s.size(); i += 3) {
+        size_t left = s.size() - i;
+        uint32_t v = (uint32_t)(unsigned char)s[i] << 16;
+        if (left > 1) v |= (uint32_t)(unsigned char)s[i + 1] << 8;
+        if (left > 2) v |= (uint32_t)(unsigned char)s[i + 2];
+        out += tab[(v >> 18) & 63];
+        out += tab[(v >> 12) & 63];
+        out += left > 1 ? tab[(v >> 6) & 63] : '=';
+        out += left > 2 ? tab[v & 63] : '=';
+    }
+    return out;
+}

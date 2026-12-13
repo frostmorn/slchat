@@ -63,7 +63,7 @@ void send_chat(Client* cl, const std::string& text, int type)
     send_msg(&cl->cur, MSG_ChatFromViewer, b, true);
 }
 
-void send_im(Client* cl, const Uuid& to, const std::string& text)
+void send_im(Client* cl, const Uuid& to, const std::string& text, int dialog)
 {
     Buf b;
     agent_block(cl, b);
@@ -73,7 +73,7 @@ void send_im(Client* cl, const Uuid& to, const std::string& text)
     put_uuid(b, uuid_zero());                           /* RegionID */
     put_vec3(b, cl->pos[0], cl->pos[1], cl->pos[2]);
     put_u8(b, 0);                                       /* Offline */
-    put_u8(b, IM_NOTHING_SPECIAL);
+    put_u8(b, (uint8_t)dialog);
     put_uuid(b, uuid_xor(cl->agent_id, to));            /* p2p session id */
     put_u32(b, 0);                                      /* Timestamp */
     put_str1(b, cl->first + " " + cl->last);

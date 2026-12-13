@@ -4,6 +4,7 @@
 #include "base/util.h"
 #include "proto/protocol.h"
 #include "session/caps.h"
+#include "session/events.h"
 #include "session/parcel.h"
 #include "session/people.h"
 #include "session/send.h"
@@ -39,6 +40,7 @@ static void on_chat(Client* cl, Rd* r)
     std::string msg = rd_str2(r);
     if (r->err || msg.empty() || ctype == CHAT_START || ctype == CHAT_STOP) return;
     if (stype == 1) region_avatar_update(cl, src, from, p);
+    event_chat(cl, src, from, stype, ctype, msg);
     if (msg.compare(0, 4, "/me ") == 0 && stype != 2)
         say_line("* %s %s", clean(from).c_str(), clean(msg.substr(4)).c_str());
     else
@@ -69,25 +71,35 @@ static void on_im(Client* cl, Rd* r)
     case IM_NOTHING_SPECIAL:
         cl->last_im_from = from; cl->have_last_im = true;
         say_line("[IM] %s: %s", clean(name).c_str(), clean(msg).c_str());
+        event_im(cl, "message", from, name, msg);
         break;
     case IM_TYPING_START: case IM_TYPING_STOP:
         break;
     case IM_LURE_USER:
         cl->last_lure = id; cl->have_lure = true;
         say_line("[teleport offer] %s: %s   (type /accept to go)", clean(name).c_str(), clean(msg).c_str());
+        event_im(cl, "teleport_offer", from, name, msg);
+        break;
+    case IM_TELEPORT_REQUEST:
+        say_line("[teleport request] %s: %s", clean(name).c_str(), clean(msg).c_str());
+        event_im(cl, "teleport_request", from, name, msg);
         break;
     case IM_FROM_TASK: case IM_FROM_TASK_AS_ALERT:
         say_line("[object IM] %s: %s", clean(name).c_str(), clean(msg).c_str());
+        event_im(cl, "object", from, name, msg);
         break;
     case IM_MESSAGEBOX:
         say_line("[notice] %s", clean(msg).c_str());
+        event_im(cl, "notice", from, name, msg);
         break;
     case IM_FRIENDSHIP_OFFERED:
         known_add(cl, from, name);
         say_line("[friend request] %s: %s (accepting is not supported)", clean(name).c_str(), clean(msg).c_str());
+        event_im(cl, "friend_request", from, name, msg);
         break;
     case IM_SESSION_SEND:
         say_line("[group/conf] %s: %s", clean(name).c_str(), clean(msg).c_str());
+        event_im(cl, "group", from, name, msg);
         break;
     default:
         VLOG(cl, "IM dialog %d from %s: %s", dialog, clean(name).c_str(), clean(msg).c_str());
@@ -224,6 +236,7 @@ static void handle_message(Client* cl, Circuit* c, uint32_t key, Rd* r)
         if (r->err) break;
         c->handle = handle;
         memcpy(cl->pos, pos, sizeof pos);
+        cl->in_world = true;
         say_line("* in world at <%.0f, %.0f, %.0f>", pos[0], pos[1], pos[2]);
         if (c == &cl->nxt) tp_arrived(cl);
         else               send_throttle(cl, c);

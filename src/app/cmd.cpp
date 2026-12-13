@@ -1,6 +1,8 @@
 #include "app/cmd.h"
 
+#include "app/aliases.h"
 #include "app/core.h"
+#include "app/ipc.h"
 #include "app/scripts.h"
 #include "base/output.h"
 #include "base/util.h"
@@ -171,6 +173,12 @@ static void print_help()
     say_line("/script [name [args]]  run ~/.slchat/scripts/<name> in the background");
     say_line("/script list      running scripts: launch time, pid, name, args");
     say_line("/script kill <pid>  stop a running script (again: SIGKILL)");
+#ifdef SL_ENABLE_IPC
+    say_line("/ipc              companion channels: sockets, pipes, status, peers");
+    say_line("/ipc send <pid|general> <text>  control command to a companion");
+#endif
+    say_line("/alias [name [expansion]]  list, show or define a shortcut");
+    say_line("/unalias <name>   remove a shortcut");
     say_line("/quit             log out");
 }
 
@@ -354,7 +362,7 @@ static void cmd_tpto(Client* cl, const std::string& arg) {
 static void cmd_tprequest(Client* cl, const std::string& arg) {
     Uuid target_id;
     if (!resolve_person(cl, arg, &target_id)) return;
-    send_im(cl, target_id, "Teleport request");
+    send_im(cl, target_id, "Teleport request", IM_TELEPORT_REQUEST);
     say_line("* sent teleport request to %s", uuid_str(target_id).c_str());
 }
 
@@ -624,6 +632,12 @@ static std::vector<std::string> complete_friend(Client* cl, const std::string& p
     for (size_t i = 0; i < cl->known.size(); i++) {
         if (match_prefix(cl->known[i].name, prefix)) candidates.push_back(cl->known[i].name);
     }
+    if (!prefix.empty()) {                              /* by id too, once something is typed */
+        for (size_t i = 0; i < cl->friends.size(); i++) {
+            std::string id = uuid_str(cl->friends[i].id);
+            if (!uuid_is_zero(cl->friends[i].id) && match_prefix(id, prefix)) candidates.push_back(id);
+        }
+    }
     return candidates;
 }
 
@@ -729,14 +743,39 @@ static const CommandDef G_COMMANDS[] = {
     { "/parcelmedia", "/parcelmedia",      cmd_parcelmedia, nullptr },
     { "/media",      "/parcelmedia",       cmd_parcelmedia, nullptr },
     { "/script",     "/script <name>|list|kill|scan", cmd_script, complete_script },
+#ifdef SL_ENABLE_IPC
+    { "/ipc",        "/ipc [send <pid|general> <text>]", cmd_ipc, complete_ipc },
+#endif
+    { "/alias",      "/alias [name [expansion]]", cmd_alias, complete_alias },
+    { "/unalias",    "/unalias <name>",    cmd_unalias,    complete_alias },
     { "/quit",       "/quit",              cmd_quit,       nullptr },
     { "/exit",       "/quit",              cmd_quit,       nullptr },
     { "/help",       "/help",              cmd_help,       nullptr },
     { "/?",          "/help",              cmd_help,       nullptr }
 };
 
+static const CommandDef* find_command(const std::string& verb)
+{
+    for (size_t i = 0; i < sizeof(G_COMMANDS) / sizeof(G_COMMANDS[0]); i++)
+        if (verb == G_COMMANDS[i].name) return &G_COMMANDS[i];
+    return NULL;
+}
+
+bool client_is_command(const std::string& verb) { return find_command(verb) != NULL; }
+
+/* aliases may use aliases, but not for ever */
+static const int MAX_ALIAS_DEPTH = 8;
+
 void client_command(Client* cl, const std::string& raw)
 {
+#ifdef SL_ENABLE_IPC
+    /* what is said while a command runs is its output: it goes back to whoever issued it */
+    struct InCommand {
+        Client* cl;
+        InCommand(Client* c) : cl(c) { cl->in_command++; }
+        ~InCommand() { cl->in_command--; }
+    } in_command(cl);
+#endif
     std::string line = trim(raw);
     if (line.empty()) return;
     if (line[0] != '/') { send_chat(cl, line, CHAT_NORMAL); return; }
@@ -751,22 +790,29 @@ void client_command(Client* cl, const std::string& raw)
     split_word(line, &cmd, &arg);
     cmd = lower(cmd);
 
+    const CommandDef* def = find_command(cmd);
+    std::string expanded;
+    if (!def && alias_expand(cl, cmd, arg, &expanded)) {
+        if (cl->alias_depth >= MAX_ALIAS_DEPTH) {
+            say_line("* alias %s expands into itself", cmd.c_str());
+            return;
+        }
+        /* "//name" means the same for an alias as for a command; plain text is chat either way */
+        if (chat_output && expanded.compare(0, 1, "/") == 0 && expanded.compare(0, 2, "//") != 0)
+            expanded = "/" + expanded;
+        cl->alias_depth++;
+        client_command(cl, expanded);
+        cl->alias_depth--;
+        return;
+    }
+
     std::vector<std::string> captured;
     if (chat_output) {
         g_captured_lines = &captured;
     }
 
-    bool found = false;
-    for (size_t i = 0; i < sizeof(G_COMMANDS) / sizeof(G_COMMANDS[0]); i++) {
-        if (cmd == G_COMMANDS[i].name) {
-            found = true;
-            G_COMMANDS[i].handler(cl, arg);
-            break;
-        }
-    }
-    if (!found) {
-        say_line("* unknown command %s (try /help)", cmd.c_str());
-    }
+    if (def) def->handler(cl, arg);
+    else     say_line("* unknown command %s (try /help)", cmd.c_str());
 
     if (chat_output) {
         g_captured_lines = nullptr;
@@ -797,6 +843,9 @@ std::vector<std::string> client_complete(Client* cl, const std::string& line, si
             if (match_prefix(G_COMMANDS[i].name, prefix)) {
                 candidates.push_back(G_COMMANDS[i].name);
             }
+        }
+        for (std::map<std::string, std::string>::const_iterator it = cl->aliases.begin(); it != cl->aliases.end(); ++it) {
+            if (match_prefix("/" + it->first, prefix)) candidates.push_back("/" + it->first);
         }
         return candidates;
     }

@@ -5,6 +5,7 @@
 
 void client_command(Client* cl, const std::string& raw);
 std::vector<std::string> client_complete(Client* cl, const std::string& line, size_t cursor);
+bool client_is_command(const std::string& verb);           /* "/name": a built-in command? */
 
 /* One entry of a sub-command table (/lmark add, /script kill, ...).  An alias works but is not
  * offered by completion. */

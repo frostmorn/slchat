@@ -2,6 +2,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdio.h>
 #include <string>
 #include <vector>
 
@@ -24,9 +25,24 @@ void split_word(const std::string& s, std::string* word, std::string* rest);
 /* does str start with prefix?  (exactly, or ignoring case) */
 bool match_prefix(const std::string& str, const std::string& prefix);
 
+/* Input that arrives in pieces: add `data` to the unfinished line in *partial and move every complete
+ * line (without its CR/LF) to *lines.  With nothing new, a line that has been unfinished for `idle`
+ * seconds is taken as it is. */
+void take_lines(const std::string& data, std::string* partial, double* partial_at, double now,
+                double idle, std::vector<std::string>* lines);
+
+std::string random_hex(size_t bytes);                     /* from /dev/urandom */
+
+/* s as a piece of a file name: at most max of [A-Za-z0-9_-], everything else becomes '_' */
+std::string file_name_part(const std::string& s, size_t max);
+
 /* The lines of ~/.slchat/<filename> that are neither blank nor comments (#), trimmed.
  * False when the file cannot be opened. */
 bool config_read_lines(const std::string& filename, std::vector<std::string>* lines);
 
-/* ~/.slchat/<filename> (the directory is created when missing; ./.slchat without $HOME) */
+/* ~/.slchat/<filename> (the directory is created when missing and kept owner-only; ./.slchat
+ * without $HOME) */
 std::string config_path(const std::string& filename);
+
+/* ~/.slchat/<filename> emptied and opened for writing, readable by the owner only; NULL on failure */
+FILE* config_open_write(const std::string& filename);

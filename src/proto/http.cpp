@@ -94,6 +94,7 @@ void http_pump(Http* h)
         if (!r || !r->active || r->easy != easy) continue;   /* cancelled meanwhile */
 
         HttpResult res;
+        res.req = r;
         res.rc = m->data.result;
         res.status = 0;
         curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &res.status);

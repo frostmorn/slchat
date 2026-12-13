@@ -15,6 +15,26 @@
 
 static Client* g_pipe_client = NULL;       /* whose slpipeout the output tee writes to */
 
+/* /tmp is shared: a file someone else made must not become our input or receive our chat.  Ours is
+ * kept readable and writable by us alone. */
+static bool ours_and_private(int fd)
+{
+    struct stat st;
+    if (fstat(fd, &st) != 0) return false;
+    if (!S_ISREG(st.st_mode) || st.st_uid != getuid()) { errno = EPERM; return false; }
+    return (st.st_mode & 077) == 0 || fchmod(fd, 0600) == 0;
+}
+
+/* create (or take over) one of the two files, empty; 0, or what went wrong */
+static int make_private_file(const std::string& path)
+{
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    if (fd < 0) return errno;
+    int err = ours_and_private(fd) && ftruncate(fd, 0) == 0 ? 0 : errno;
+    close(fd);
+    return err;
+}
+
 /* the output tee: append everything said to slpipeout */
 static void pipe_out_write(const std::string& text)
 {
@@ -23,6 +43,7 @@ static void pipe_out_write(const std::string& text)
     /* O_NOFOLLOW + 0600: never write through a symlink, never create a world-readable copy of our chat */
     int fd = open(cl->pipe_out_path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
+    if (!ours_and_private(fd)) { close(fd); return; }
     FILE* f = fdopen(fd, "ab");
     if (!f) { close(fd); return; }
 
@@ -70,15 +91,14 @@ void pipes_start(Client* cl)
     g_output_tee = pipe_out_write;
 
     cl->pipe_path = "/tmp/slpipein_" + av;
-    /* fresh and empty (old lines are not replayed); 0600 + O_NOFOLLOW so nobody else can speak
-     * through our avatar or point the path at one of our files */
-    int pfd = open(cl->pipe_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
-    int perr = errno;
+    /* fresh and empty (old lines are not replayed); 0600 + O_NOFOLLOW + ownership so nobody else
+     * can speak through our avatar or point the path at one of our files */
+    int perr = make_private_file(cl->pipe_path);
     cl->pipe_leftover.clear();
     cl->pipe_leftover_at = 0;
     cl->pipe_warned = false;
-    if (pfd >= 0) {
-        close(pfd);
+    cl->pipe_pending.clear();
+    if (perr == 0) {
         say_line("* pipe input monitor active: %s", cl->pipe_path.c_str());
     } else {
         say_line("* pipe input disabled, cannot create %s: %s", cl->pipe_path.c_str(), strerror(perr));
@@ -88,10 +108,8 @@ void pipes_start(Client* cl)
     /* slpipeout: everything shown (see say_line) is appended here.  Same precautions as the input
      * file, and 0600 matters even more: this file carries IMs */
     cl->pipe_out_path = "/tmp/slpipeout_" + av;
-    int ofd = open(cl->pipe_out_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
-    int oerr = errno;
-    if (ofd >= 0) {
-        close(ofd);
+    int oerr = make_private_file(cl->pipe_out_path);
+    if (oerr == 0) {
         say_line("* pipe output monitor active: %s", cl->pipe_out_path.c_str());
     } else {
         say_line("* pipe output disabled, cannot create %s: %s", cl->pipe_out_path.c_str(), strerror(oerr));
@@ -99,23 +117,20 @@ void pipes_start(Client* cl)
     }
 }
 
-/* send_chat() keeps at most this many bytes of a chat message and drops the rest, so the pipe must
- * never hand it more: pieces are cut here, and a piece never ends inside a UTF-8 character. */
-/* Say a run of plain pipe lines: handled like typed input, one message at a time. */
-static void pipe_say(Client* cl, std::vector<std::string>* plain)
+/* send_chat() keeps at most CHAT_MAX_BYTES of a message and drops the rest, so a run of plain lines
+ * is packed into pieces that fit (see pack_lines). */
+static void plain_units(std::vector<std::string>* plain, std::deque<std::string>* units)
 {
     std::vector<std::string> messages = pack_lines(*plain, CHAT_MAX_BYTES);
     plain->clear();
     for (size_t i = 0; i < messages.size(); i++) {
         std::string text = trim(messages[i]);
-        if (!text.empty()) client_command(cl, text);
+        if (!text.empty()) units->push_back(text);
     }
 }
 
-/* Lines taken from the pipe file, handled like typed input.  A line starting with / is a command and
- * runs on its own (whole: cutting it would turn its tail into chat).  The plain lines between
- * commands become chat, several lines to a message while they fit (see pack_lines). */
-static void pipe_dispatch(Client* cl, const std::vector<std::string>& lines)
+/* A command stays whole: cutting it would turn its tail into chat. */
+void input_units(const std::vector<std::string>& lines, std::deque<std::string>* units)
 {
     std::vector<std::string> plain;
     for (size_t i = 0; i < lines.size(); i++) {
@@ -123,11 +138,21 @@ static void pipe_dispatch(Client* cl, const std::vector<std::string>& lines)
             plain.push_back(lines[i]);
             continue;
         }
-        pipe_say(cl, &plain);
+        plain_units(&plain, units);
         std::string command = trim(lines[i]);
-        if (!command.empty()) client_command(cl, command);
+        if (!command.empty()) units->push_back(command);
     }
-    pipe_say(cl, &plain);
+    plain_units(&plain, units);
+}
+
+/* run what was read, until a teleport starts: chat sent to the circuit being left is lost */
+static void run_pending(Client* cl)
+{
+    while (!cl->pipe_pending.empty() && cl->tp == TP_IDLE && !cl->logging_out) {
+        std::string unit = cl->pipe_pending.front();
+        cl->pipe_pending.pop_front();
+        client_command(cl, unit);
+    }
 }
 
 /* How long a line without a newline may sit in the pipe before it is sent anyway.  A writer that
@@ -143,11 +168,14 @@ static const double PIPE_IDLE_FLUSH = 0.5;
 void client_check_pipe(Client* cl)
 {
     if (cl->pipe_path.empty()) return;
+    run_pending(cl);
+    if (!cl->pipe_pending.empty()) return;              /* read more only when that is done */
 
     std::string data;
     struct stat st;
     if (stat(cl->pipe_path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
         int fd = open(cl->pipe_path.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0 && !ours_and_private(fd)) { close(fd); fd = -1; errno = EPERM; }
         if (fd < 0) {
             if (!cl->pipe_warned) {
                 cl->pipe_warned = true;
@@ -178,26 +206,9 @@ void client_check_pipe(Client* cl)
         data.erase(std::remove(data.begin(), data.end(), '\0'), data.end());
     }
 
-    double now = now_s();
     std::vector<std::string> lines;
-    if (!data.empty()) {
-        std::string chunk = cl->pipe_leftover + data;
-        cl->pipe_leftover.clear();
-        size_t pos = 0;
-        for (;;) {
-            size_t nl = chunk.find('\n', pos);
-            if (nl == std::string::npos) { cl->pipe_leftover = chunk.substr(pos); break; }
-            std::string line = chunk.substr(pos, nl - pos);
-            if (!line.empty() && line[line.size() - 1] == '\r') line.resize(line.size() - 1);
-            lines.push_back(line);
-            pos = nl + 1;
-        }
-        cl->pipe_leftover_at = now;
-    } else if (!cl->pipe_leftover.empty() && now - cl->pipe_leftover_at >= PIPE_IDLE_FLUSH) {
-        std::string line = cl->pipe_leftover;
-        cl->pipe_leftover.clear();
-        if (!line.empty() && line[line.size() - 1] == '\r') line.resize(line.size() - 1);
-        lines.push_back(line);
-    }
-    if (!lines.empty()) pipe_dispatch(cl, lines);
+    take_lines(data, &cl->pipe_leftover, &cl->pipe_leftover_at, now_s(), PIPE_IDLE_FLUSH, &lines);
+    if (lines.empty()) return;
+    input_units(lines, &cl->pipe_pending);
+    run_pending(cl);
 }

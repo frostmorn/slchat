@@ -35,5 +35,17 @@ const Val*  val_first(const Val* m, std::initializer_list<const char*> keys);
 bool        val_get_uuid(const Val* m, const char* key, Uuid* out);
 Uuid        val_uuid(const Val* m, const char* key);               /* zero when absent or not a uuid */
 
+/* building a tree; val_put appends a map member, val_push an array item */
+Val  val_map();
+Val  val_array();
+Val  val_of_str (const std::string& s);
+Val  val_of_int (int64_t i);
+Val  val_of_real(double r);
+Val  val_of_bool(bool b);
+void val_put (Val* map, const std::string& key, const Val& v);
+void val_push(Val* array, const Val& v);
+
+std::string llsd_write(const Val& v);                     /* "<llsd>...</llsd>" */
+
 bool llsd_parse(const std::string& xml, Val* out);
 bool xmlrpc_parse_response(const std::string& xml, Val* out, std::string* fault);

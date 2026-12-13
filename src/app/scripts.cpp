@@ -1,6 +1,7 @@
 #include "app/scripts.h"
 
 #include "app/cmd.h"
+#include "app/ipc.h"
 #include "base/output.h"
 #include "base/util.h"
 
@@ -16,6 +17,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(SL_ENABLE_IPC) && defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 extern char** environ;
 
@@ -68,13 +72,127 @@ static bool script_name_ok(const std::string& n)
     return !n.empty() && n != "." && n != ".." && n.find('/') == std::string::npos;
 }
 
+/* A script gets stdin, stdout and stderr and nothing else of ours: not another script's channel, and
+ * not the sockets and pipes libcurl opens without close-on-exec. */
+static void close_on_exec_all()
+{
+    DIR* d = opendir("/proc/self/fd");
+    if (!d) {                                           /* no procfs: the low ones will have to do */
+        for (int fd = 3; fd < 1024; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);
+        return;
+    }
+    while (struct dirent* ent = readdir(d)) {
+        int fd = atoi(ent->d_name);                     /* "." and ".." give 0 */
+        if (fd > 2) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    closedir(d);
+}
+
+#ifndef SL_ENABLE_IPC
+
+/* Starts `path` with no stdin, stdout and stderr discarded, default signal handling and a session
+ * (so a process group) of its own.  0, or the errno of what failed. */
+static int spawn_job(const char* path, char** argv, char** envp, pid_t* pid)
+{
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+
+    /* we ignore SIGPIPE and handle SIGINT; an ignored signal stays ignored across exec */
+    sigset_t no_sigs, dfl_sigs;
+    sigemptyset(&no_sigs);
+    sigemptyset(&dfl_sigs);
+    sigaddset(&dfl_sigs, SIGPIPE);
+    sigaddset(&dfl_sigs, SIGINT);
+    sigaddset(&dfl_sigs, SIGCHLD);
+    int flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+#ifdef POSIX_SPAWN_SETSID
+    flags |= POSIX_SPAWN_SETSID;        /* new session: also no controlling terminal; pgid == pid */
+#else
+    flags |= POSIX_SPAWN_SETPGROUP;     /* pgroup 0: a new group led by the child */
+#endif
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setsigmask(&attr, &no_sigs);
+    posix_spawnattr_setsigdefault(&attr, &dfl_sigs);
+    posix_spawnattr_setflags(&attr, (short)flags);
+
+    int rc = posix_spawn(pid, path, &fa, &attr, argv, envp);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+    return rc;
+}
+
+#else
+
+/* The same job, supervised: on Linux the kernel sends it SIGTERM if we die without cleaning up.
+ * posix_spawn cannot ask for that, hence fork and exec.  Between them only async-signal-safe calls
+ * are made (libcurl may run threads).  An exec that fails is reported through a pipe that a
+ * successful one closes. */
+static int spawn_job(const char* path, char** argv, char** envp, pid_t* pid)
+{
+    int report[2];
+    if (pipe(report) != 0) return errno;
+    fcntl(report[0], F_SETFD, FD_CLOEXEC);
+    fcntl(report[1], F_SETFD, FD_CLOEXEC);
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (child < 0) {
+        int e = errno;
+        close(report[0]);
+        close(report[1]);
+        return e;
+    }
+    if (child == 0) {
+        setsid();
+#ifdef __linux__
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (getppid() != parent) _exit(127);        /* we were gone before it was set */
+#endif
+        int in = open("/dev/null", O_RDONLY), out = open("/dev/null", O_WRONLY);
+        dup2(in, 0);
+        dup2(out, 1);
+        dup2(out, 2);
+        if (in > 2) close(in);
+        if (out > 2) close(out);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        execve(path, argv, envp);
+        int e = errno;
+        ssize_t ignored = write(report[1], &e, sizeof e);
+        (void)ignored;
+        _exit(127);
+    }
+    close(report[1]);
+    int e = 0;
+    ssize_t n;
+    while ((n = read(report[0], &e, sizeof e)) < 0 && errno == EINTR) {}
+    close(report[0]);
+    if (n == (ssize_t)sizeof e) {                   /* exec failed */
+        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+        return e;
+    }
+    *pid = child;
+    return 0;
+}
+
+#endif
+
 /* Starts ~/.slchat/scripts/<name> as a background job.
  *
  * The job gets: no stdin, stdout and stderr discarded (they would otherwise be drawn over the
  * ncurses screen; scripts talk to us through $SL_PIPE_IN / $SL_PIPE_OUT), default signal
  * handling, and a session/process group of its own so that /script kill reaches whatever the
- * script itself started.  posix_spawn rather than fork: everything is prepared here, and an
- * exec that fails (no shebang, ...) is reported instead of being a silent exit(127). */
+ * script itself started (see spawn_job).  With SL_ENABLE_IPC those two pipes and $SL_SOCKET belong
+ * to this launch alone. */
 static void script_launch(Client* cl, const std::string& name, const std::string& args)
 {
     std::string dir = scripts_dir();
@@ -119,8 +237,22 @@ static void script_launch(Client* cl, const std::string& name, const std::string
     own.push_back("SL_SESSION_ID=" + uuid_str(cl->session_id));
     own.push_back("SL_SIM=" + cl->cur.sim_name);
     own.push_back("SL_LOCATION=" + std::string(loc));
-    own.push_back("SL_PIPE_IN=" + cl->pipe_path);       /* the real paths: see client_connect, they are */
-    own.push_back("SL_PIPE_OUT=" + cl->pipe_out_path);  /* not simply First_Last                        */
+    std::string pipe_in = cl->pipe_path;                /* the shared drop boxes ... */
+    std::string pipe_out = cl->pipe_out_path;
+#ifdef SL_ENABLE_IPC
+    IpcChannel* channel = nullptr;                      /* ... unless the launch gets its own */
+    std::string socket_path;
+    if (cl->ipc) {
+        channel = ipc_script_open(cl, name);
+        if (!channel) return;                           /* never fall back to sharing */
+        ipc_script_paths(channel, &pipe_in, &pipe_out, &socket_path);
+    }
+    own.push_back("SL_AVATAR_NAME=" + cl->first + (cl->last.empty() ? "" : " " + cl->last));
+    own.push_back("SL_CAPABILITIES_URI=" + cl->cur.seed_cap);
+    own.push_back("SL_SOCKET=" + socket_path);
+#endif
+    own.push_back("SL_PIPE_IN=" + pipe_in);             /* the real paths: they are not simply */
+    own.push_back("SL_PIPE_OUT=" + pipe_out);           /* First_Last                          */
     std::vector<char*> envp;
     for (char** e = environ; e && *e; e++) {
         bool skip = strncmp(*e, "SL_PASSWORD=", 12) == 0;   /* the account password is not for scripts */
@@ -131,39 +263,19 @@ static void script_launch(Client* cl, const std::string& name, const std::string
     for (size_t i = 0; i < own.size(); i++) envp.push_back((char*)own[i].c_str());
     envp.push_back(nullptr);
 
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
-
-    /* we ignore SIGPIPE and handle SIGINT; an ignored signal stays ignored across exec */
-    sigset_t no_sigs, dfl_sigs;
-    sigemptyset(&no_sigs);
-    sigemptyset(&dfl_sigs);
-    sigaddset(&dfl_sigs, SIGPIPE);
-    sigaddset(&dfl_sigs, SIGINT);
-    sigaddset(&dfl_sigs, SIGCHLD);
-    int flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
-#ifdef POSIX_SPAWN_SETSID
-    flags |= POSIX_SPAWN_SETSID;        /* new session: also no controlling terminal; pgid == pid */
-#else
-    flags |= POSIX_SPAWN_SETPGROUP;     /* pgroup 0: a new group led by the child */
-#endif
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    posix_spawnattr_setsigmask(&attr, &no_sigs);
-    posix_spawnattr_setsigdefault(&attr, &dfl_sigs);
-    posix_spawnattr_setflags(&attr, (short)flags);
-
     pid_t pid = 0;
-    int rc = posix_spawn(&pid, path.c_str(), &fa, &attr, argv.data(), envp.data());
-    posix_spawn_file_actions_destroy(&fa);
-    posix_spawnattr_destroy(&attr);
+    close_on_exec_all();
+    int rc = spawn_job(path.c_str(), argv.data(), envp.data(), &pid);
     if (rc != 0) {
+#ifdef SL_ENABLE_IPC
+        if (channel) ipc_script_failed(cl, channel);
+#endif
         say_line("* failed to start script %s: %s", name.c_str(), strerror(rc));
         return;
     }
+#ifdef SL_ENABLE_IPC
+    if (channel) ipc_script_started(channel, pid);
+#endif
 
     char hms[16];
     time_t t = time(NULL);
@@ -199,6 +311,9 @@ void client_reap_scripts(Client* cl)
         }
         /* r < 0: not our child any more; either way it is not running as far as we can tell */
         cl->running_scripts.erase(cl->running_scripts.begin() + i);
+#ifdef SL_ENABLE_IPC
+        ipc_script_ended(cl, rs.pid);
+#endif
     }
 }
 
