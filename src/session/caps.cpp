@@ -177,6 +177,16 @@ void eq_poll(Client* cl)
     body += "<key>done</key><boolean>false</boolean></map></llsd>";
     http_start(&cl->http, &cl->eq, "EQ", http_full_cb<Client, on_eq>, cl->eq_url, body, 90);
 }
+/* LLSD has no unsigned type: the grid sends a U32 as 4 bytes, most significant first */
+static uint32_t val_u32(const Val* v)
+{
+    if (v && v->t == Val::BIN && v->s.size() == 4) {
+        const unsigned char* b = (const unsigned char*)v->s.data();
+        return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+    }
+    return (uint32_t)val_int(v);
+}
+
 static void handle_event(Client* cl, const std::string& name, const Val* body)
 {
     if (name == "TeleportFinish") {
@@ -191,6 +201,8 @@ static void handle_event(Client* cl, const std::string& name, const Val* body)
         if (pd) {
             on_parcel_properties(cl, (int32_t)val_int(val_get(pd, "RequestResult")),
                                  (int32_t)val_int(val_get(pd, "SequenceID")),
+                                 (int32_t)val_int(val_get(pd, "LocalID"), -1),
+                                 val_u32(val_get(pd, "ParcelFlags")),
                                  val_str(val_get(pd, "Name")), val_str(val_get(pd, "MusicURL")),
                                  val_str(val_get(pd, "MediaURL")));
         }

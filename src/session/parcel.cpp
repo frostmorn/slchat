@@ -40,9 +40,15 @@ int32_t send_parcel_request(Client* cl)
 }
 
 /* ParcelProperties, from UDP (OpenSim, old sims) or from the event queue (main grid). */
-void on_parcel_properties(Client* cl, int32_t result, int32_t seq, const std::string& name,
-                          const std::string& music, const std::string& media)
+void on_parcel_properties(Client* cl, int32_t result, int32_t seq, int32_t local_id, uint32_t flags,
+                          const std::string& name, const std::string& music, const std::string& media)
 {
+    /* negative SequenceIDs answer selections, hovering and collisions; the others are about us */
+    if (result >= 0 && seq >= 0) {
+        cl->parcel_local_id = local_id;
+        cl->parcel_flags = flags;
+        cl->parcel_region = cl->cur.handle;
+    }
     if (cl->parcel_report_seq == 0 || seq != cl->parcel_report_seq) return;
     cl->parcel_report_seq = 0;
     std::vector<std::string> lines;

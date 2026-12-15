@@ -176,6 +176,11 @@ struct Client {
     bool        parcel_report_to_chat = false;  /* it was typed as //parcelmedia */
     double      parcel_report_deadline = 0;
 
+    /* the parcel we stand on; companions need it to pick the voice channel (parcel) */
+    int32_t     parcel_local_id = -1;
+    uint32_t    parcel_flags = 0;
+    uint64_t    parcel_region = 0;              /* handle of the region they belong to, 0 = unknown */
+
     int         verbose = 0;
     bool        logging_out = false;
     double      logout_deadline = 0;

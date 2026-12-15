@@ -229,7 +229,7 @@ The client sends:
 | `type` | Fields |
 |---|---|
 | `hello` | `protocol` (1), `avatar`, `agent_id`, `channel`. Sent on connect, followed by `state` and `avatars`. |
-| `state` | `region`, `pos`, `in_world`, `teleport` (`idle`, `lookup`, `requested`, `arriving`), `capabilities_uri`, `capabilities`. Sent on change. |
+| `state` | `region`, `pos`, `in_world`, `teleport` (`idle`, `lookup`, `requested`, `arriving`), `capabilities_uri`, `capabilities`, `origin` (the region's corner in grid metres, `[x, y]`), `parcel` (the one you stand on: `local_id`, `voice`, `estate_voice`; absent until the sim has told). Sent on change. |
 | `avatars` | `avatars`: `id`, `name`, `pos` of the others in the region. Sent on change. |
 | `chat` | `from`, `from_id`, `source`, `volume`, `text`. |
 | `im` | `from`, `from_id`, `kind` (`message`, `teleport_offer`, `teleport_request`, `object`, `notice`, `friend_request`, `group`), `text`. |

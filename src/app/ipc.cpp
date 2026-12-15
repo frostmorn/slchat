@@ -9,6 +9,7 @@
 #include "base/util.h"
 #include "proto/ipc.h"
 #include "session/caps.h"
+#include "session/parcel.h"
 
 #include <algorithm>
 #include <list>
@@ -56,6 +57,9 @@ struct IpcHub {
     std::string sent_state, sent_avatars;
     double      state_due = 0, avatars_due = 0;
     bool        shutdown_sent = false;
+    uint64_t    parcel_asked_region = 0;    /* where we last asked for the parcel we stand on */
+    int         parcel_asked_x = 0, parcel_asked_y = 0;
+    double      parcel_asked_at = 0;
 };
 
 static Client* g_ipc_client = nullptr;      /* for the output tee */
@@ -105,6 +109,19 @@ static Val state_frame(const Client* cl)
     for (std::map<std::string, std::string>::const_iterator it = cl->voice_caps.begin(); it != cl->voice_caps.end(); ++it)
         val_push(&caps, val_of_str(it->first));
     val_put(&f, "capabilities", caps);
+    if (cl->cur.handle) {                       /* the region's south-west corner, in grid metres */
+        Val origin = val_array();
+        val_push(&origin, val_of_int((int64_t)(cl->cur.handle >> 32)));
+        val_push(&origin, val_of_int((int64_t)(cl->cur.handle & 0xffffffffu)));
+        val_put(&f, "origin", origin);
+    }
+    if (cl->parcel_region && cl->parcel_region == cl->cur.handle) {
+        Val parcel = val_map();
+        val_put(&parcel, "local_id", val_of_int(cl->parcel_local_id));
+        val_put(&parcel, "voice", val_of_bool((cl->parcel_flags & (1u << 29)) != 0));        /* PF_ALLOW_VOICE_CHAT */
+        val_put(&parcel, "estate_voice", val_of_bool((cl->parcel_flags & (1u << 30)) != 0)); /* PF_USE_ESTATE_VOICE_CHAN */
+        val_put(&f, "parcel", parcel);
+    }
     return f;
 }
 
@@ -379,6 +396,22 @@ static void run_unit(Client* cl, IpcChannel& ch, const Unit& u)
     }
 }
 
+/* Keep cl->parcel_* current: ask when we enter another 4 m cell or region, and again if unanswered. */
+static void track_parcel(Client* cl, double now)
+{
+    IpcHub* hub = cl->ipc;
+    if (!cl->in_world || cl->tp != TP_IDLE || !cl->cur.handle || now < hub->parcel_asked_at + 1.0) return;
+    int x = (int)cl->pos[0] / 4, y = (int)cl->pos[1] / 4;
+    bool moved = hub->parcel_asked_region != cl->cur.handle || x != hub->parcel_asked_x || y != hub->parcel_asked_y;
+    bool unanswered = cl->parcel_region != cl->cur.handle && now >= hub->parcel_asked_at + 10.0;
+    if (!moved && !unanswered) return;
+    hub->parcel_asked_region = cl->cur.handle;
+    hub->parcel_asked_x = x;
+    hub->parcel_asked_y = y;
+    hub->parcel_asked_at = now;
+    send_parcel_request(cl);
+}
+
 /* state and region avatars, to whoever is connected, when they change */
 static void publish(Client* cl, double now)
 {
@@ -436,6 +469,7 @@ void ipc_tick(Client* cl)
             }
         }
     }
+    if (!cl->logging_out) track_parcel(cl, now);
     publish(cl, now);
     for (std::list<IpcChannel>::iterator it = hub->channels.begin(); it != hub->channels.end(); ) {
         write_channel(*it);

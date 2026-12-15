@@ -297,15 +297,18 @@ static void handle_message(Client* cl, Circuit* c, uint32_t key, Rd* r)
         int32_t result = (int32_t)rd_u32(r);
         int32_t seq = (int32_t)rd_u32(r);
         rd_u8(r);                                       /* SnapSelection */
-        rd_skip(r, 4 * 4);                              /* Self/Other/PublicCount, LocalID */
+        rd_skip(r, 3 * 4);                              /* Self/Other/PublicCount */
+        int32_t local_id = (int32_t)rd_u32(r);
         rd_skip(r, 16 + 1 + 4 + 4 + 4 + 4 + 12 + 12);   /* OwnerID .. AABBMax */
         rd_skip(r, rd_u16(r));                          /* Bitmap */
-        rd_skip(r, 4 + 1 + 8 * 4 + 4 + 4 + 4 + 4);      /* Area .. SalePrice */
+        rd_skip(r, 4 + 1 + 8 * 4 + 4 + 4);              /* Area .. OtherCleanTime */
+        uint32_t flags = rd_u32(r);                     /* ParcelFlags */
+        rd_skip(r, 4);                                  /* SalePrice */
         std::string name = rd_str1(r);
         rd_str1(r);                                     /* Desc */
         std::string music = rd_str1(r);
         std::string media = rd_str1(r);
-        if (!r->err) on_parcel_properties(cl, result, seq, name, music, media);
+        if (!r->err) on_parcel_properties(cl, result, seq, local_id, flags, name, music, media);
         break; }
     default:
         VLOG(cl, "unhandled message %08x %s", key, message_name(key));

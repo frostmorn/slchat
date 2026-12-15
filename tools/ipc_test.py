@@ -50,6 +50,7 @@ class Sim(threading.Thread):
         self.port = self.sock.getsockname()[1]
         self.peer, self.seq, self.seen = None, 0, set()
         self.chat, self.ims, self.resent, self.tp_done = [], [], 0, []
+        self.parcel_flags = (1 << 29) | (1 << 30)          # voice allowed, estate channel
 
     def send(self, name, body):
         self.seq += 1
@@ -59,6 +60,12 @@ class Sim(threading.Thread):
         self.send('ImprovedInstantMessage',
                   FRIEND.bytes + bytes(16) + b'\0' + AGENT.bytes + bytes(4) + bytes(16) + vec(0, 0, 0) +
                   b'\0' + bytes([dialog]) + bytes(16) + bytes(4) + s1(name) + s2(text))
+
+    def parcel(self, seq):
+        """ParcelProperties for parcel 7 (UDP form)."""
+        self.send('ParcelProperties', struct.pack('<iiBiiii', 0, seq, 0, 0, 0, 0, 7) + bytes(16 + 1 + 4 * 4 + 24) +
+                  struct.pack('<H', 0) + bytes(4 + 1 + 8 * 4 + 4 + 4) + struct.pack('<Ii', self.parcel_flags, 0) +
+                  s1('Test Parcel') + s1('') + s1('') + s1(''))
 
     def run(self):
         while True:
@@ -85,6 +92,8 @@ class Sim(threading.Thread):
                       vec(1, 0, 0) + struct.pack('<QI', (256000 << 32) | 256000, 0))
             self.send('CoarseLocationUpdate', b'\x02' + bytes([128, 128, 7, 130, 130, 7]) +
                       struct.pack('<hh', 0, -1) + b'\x02' + AGENT.bytes + FRIEND.bytes)
+        elif name == 'ParcelPropertiesRequest':
+            self.parcel(struct.unpack('<i', b[32:36])[0])
         elif name == 'ChatFromViewer':
             n = struct.unpack('<H', b[32:34])[0]
             text = b[34:34 + n - 1].decode()
@@ -373,6 +382,10 @@ def main():
         assert hello['protocol'] == 1 and hello['channel'] == 'bot'
         state = ca.wait('state', type='state')
         assert state['region'] == 'Test Region' and 'ProvisionVoiceAccountRequest' in state['capabilities']
+        assert state['origin'] == [256000, 256000]
+        parcel = wait(lambda: next((f['parcel'] for f in ca.frames if f['type'] == 'state' and 'parcel' in f), None),
+                      'parcel in state')
+        assert parcel == {'local_id': 7, 'voice': True, 'estate_voice': True}, parcel
         assert [x['id'] for x in ca.wait('avatars', type='avatars')['avatars']] == [str(FRIEND)]
         ca.send({'type': 'command', 'text': '/where', 'id': 'w1'})
         ca.wait('done', type='done', id='w1')
