@@ -190,7 +190,7 @@ static int spawn_job(const char* path, char** argv, char** envp, pid_t* pid)
  *
  * The job gets: no stdin, stdout and stderr discarded (they would otherwise be drawn over the
  * ncurses screen; scripts talk to us through $SL_PIPE_IN / $SL_PIPE_OUT), default signal
- * handling, and a session/process group of its own so that /script kill reaches whatever the
+ * handling, and a session/process group of its own so that /scr kill reaches whatever the
  * script itself started (see spawn_job).  With SL_ENABLE_IPC those two pipes and $SL_SOCKET belong
  * to this launch alone. */
 static void script_launch(Client* cl, const std::string& name, const std::string& args)
@@ -211,7 +211,7 @@ static void script_launch(Client* cl, const std::string& name, const std::string
         return;
     }
     if (cl->running_scripts.size() >= MAX_RUNNING_SCRIPTS) {
-        say_line("* too many scripts running (%zu), see /script list", cl->running_scripts.size());
+        say_line("* too many scripts running (%zu), see /scr ls", cl->running_scripts.size());
         return;
     }
 
@@ -294,7 +294,7 @@ static void script_launch(Client* cl, const std::string& name, const std::string
 
 /* Forgets the scripts that have finished.  Called every tick, and before anything that looks at
  * a pid: a finished script is only gone once we have waited for it, and until then its pid cannot
- * be reused by another process, which is what makes /script kill safe. */
+ * be reused by another process, which is what makes /scr kill safe. */
 void client_reap_scripts(Client* cl)
 {
     for (size_t i = 0; i < cl->running_scripts.size(); ) {
@@ -325,11 +325,11 @@ void client_kill_scripts(Client* cl)
     cl->running_scripts.clear();
 }
 
-/* /script  - what could be started */
+/* /scr  - what could be started */
 static void cmd_script_available(Client* cl, const std::string& arg)
 {
     client_scan_scripts(cl);
-    say_line("* usage: /script <name> [args] | list | kill <pid> | scan");
+    say_line("* usage: /scr NAME [ARGS] | ls | kill PID | scan");
     if (cl->available_scripts.empty()) {
         say_line("* no executable scripts found in ~/.slchat/scripts");
     } else {
@@ -346,7 +346,7 @@ static void cmd_script_scan(Client* cl, const std::string& arg)
     say_line("* scanned ~/.slchat/scripts: found %zu script(s)", cl->available_scripts.size());
 }
 
-/* /script list  - what is running now: <launch time> <pid> <script> <args> */
+/* /scr ls  - what is running now: <launch time> <pid> <script> <args> */
 static void cmd_script_list(Client* cl, const std::string& arg)
 {
     client_reap_scripts(cl);
@@ -362,7 +362,7 @@ static void cmd_script_list(Client* cl, const std::string& arg)
     }
 }
 
-/* /script kill <pid>  - SIGTERM to the script and everything it started; a second kill of the
+/* /scr kill PID  - SIGTERM to the script and everything it started; a second kill of the
  * same script is SIGKILL, for one that ignores SIGTERM.  Only pids of our own running scripts
  * are ever signalled. */
 static void cmd_script_kill(Client* cl, const std::string& arg)
@@ -371,7 +371,7 @@ static void cmd_script_kill(Client* cl, const std::string& arg)
     char* end = nullptr;
     long v = strtol(arg.c_str(), &end, 10);
     if (arg.empty() || *end != '\0' || v <= 0) {
-        say_line("* usage: /script kill <pid>");
+        say_line("* usage: /scr kill PID");
         return;
     }
     for (size_t i = 0; i < cl->running_scripts.size(); i++) {
@@ -387,13 +387,14 @@ static void cmd_script_kill(Client* cl, const std::string& arg)
         }
         return;
     }
-    say_line("* no running script with pid %ld (see /script list)", v);
+    say_line("* no running script with pid %ld (see /scr ls)", v);
 }
 
 static const SubCommandDef G_SCRIPT_SUBCOMMANDS[] = {
-    { "scan", cmd_script_scan, false },
-    { "list", cmd_script_list, false },
-    { "kill", cmd_script_kill, false },
+    { "scan", cmd_script_scan, false, "",    "look in ~/.slchat/scripts again",     NULL },
+    { "ls",   cmd_script_list, false, "",    "list the running scripts",            NULL },
+    { "list", cmd_script_list, true,  NULL,  NULL,                                  NULL },
+    { "kill", cmd_script_kill, false, "PID", "stop a running script (again: SIGKILL)", NULL },
 };
 
 void cmd_script(Client* cl, const std::string& arg)

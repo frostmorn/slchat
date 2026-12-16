@@ -98,14 +98,14 @@ This document provides a comprehensive roadmap of features to be implemented, fi
 ## 7. Inventory & Landmark Operations (`inv.cpp`, `cmd.cpp`, `util.cpp`)
 
 ### Features & Requirements
-- **Inventory Browsing**: List folder contents (`/ls` / `/lsinv`), navigate folders (`/cd`), and search item paths (`/objseek NAME`).
+- **Inventory Browsing**: List folder contents (`/inv ls`), navigate folders (`/inv cd`), and search item paths (`/inv find NAME`).
 - **Object Control**: Attach and detach inventory objects (`/attach NAME`, `/detach NAME`) by name or full path.
 - **Landmark Management**: Save landmarks (`/lmark add NAME [REGION/X/Y/Z]`), list saved landmarks (`/lmark list`), remove landmarks (`/lmark remove`), show details (`/lmark info`), and fetch inventory landmarks (`/lmark fetch`).
 - **Landmark Persistence**: Store landmarks directly on a server.
 
 ### Implementation & Fix Guidelines (`inv.cpp`, `cmd.cpp`)
 - **Capability Crawling**: Use inventory capabilities (`InventoryAPI`) to fetch folder contents and item metadata asynchronously.
-- **Path Resolution**: Resolve hierarchical inventory paths (e.g., `/My Inventory/Landmarks/...`) cleanly during `/ls`, `/cd`, and `/objseek`.
+- **Path Resolution**: Resolve hierarchical inventory paths (e.g., `/My Inventory/Landmarks/...`) cleanly during `/inv ls`, `/inv cd`, and `/inv find`.
 
 ---
 

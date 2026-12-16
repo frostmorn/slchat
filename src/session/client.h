@@ -8,6 +8,7 @@
 #include "base/uuid.h"
 #include "proto/circuit.h"
 #include "proto/http.h"
+#include "proto/protocol.h"
 
 #include <deque>
 #include <list>
@@ -38,6 +39,17 @@ struct InventoryItem {
     std::string name;
     int         type;
     Uuid        asset_id;
+    /* the rest is what RezObject and the like repeat to the sim (inv); permissions that the grid
+     * did not tell us are taken as "everything allowed", so that the sim has the say */
+    std::string desc;
+    int         inv_type = -1;
+    uint32_t    flags = 0;
+    int32_t     created_at = 0;
+    Uuid        creator_id = Uuid(), owner_id = Uuid(), group_id = Uuid();
+    uint32_t    base_mask = PERM_ALL, owner_mask = PERM_ALL, group_mask = 0, everyone_mask = 0,
+                next_owner_mask = PERM_ALL;
+    int         sale_type = SALE_NOT;
+    int32_t     sale_price = 0;
 };
 struct RegionAvatar {
     Uuid id;

@@ -129,22 +129,107 @@ const InventoryFolder* find_folder_by_path(const Client* cl, const std::string& 
     }
     return nullptr;
 }
-const InventoryItem* find_inventory_item(const Client* cl, const std::string& query_raw)
+std::vector<const InventoryItem*> find_inventory_items(const Client* cl, const std::string& query_raw)
 {
+    std::vector<const InventoryItem*> found;
     std::string q = lower(trim(query_raw));
-    if (q.empty()) return nullptr;
-    for (size_t i = 0; i < cl->inventory_items.size(); i++) {
-        if (lower(get_inventory_item_path(cl, cl->inventory_items[i])) == q) {
-            return &cl->inventory_items[i];
+    if (q.empty()) return found;
+
+    /* a path, as for folders: absolute, or else relative to where we are, or to the root */
+    std::vector<std::string> paths;
+    if (q[0] == '/') {
+        paths.push_back(q);
+    } else {
+        if (!cl->current_inv_path.empty() && cl->current_inv_path != "/") paths.push_back(lower(cl->current_inv_path) + "/" + q);
+        paths.push_back("/" + q);
+    }
+    for (size_t p = 0; p < paths.size() && found.empty(); p++) {
+        for (size_t i = 0; i < cl->inventory_items.size(); i++) {
+            if (lower(get_inventory_item_path(cl, cl->inventory_items[i])) == paths[p]) found.push_back(&cl->inventory_items[i]);
         }
     }
+    if (!found.empty()) return found;
     for (size_t i = 0; i < cl->inventory_items.size(); i++) {
-        if (lower(cl->inventory_items[i].name) == q) {
-            return &cl->inventory_items[i];
-        }
+        if (lower(cl->inventory_items[i].name) == q) found.push_back(&cl->inventory_items[i]);
+    }
+    return found;
+}
+
+const InventoryItem* find_inventory_item(const Client* cl, const std::string& query_raw)
+{
+    std::vector<const InventoryItem*> found = find_inventory_items(cl, query_raw);
+    return found.empty() ? nullptr : found[0];
+}
+
+const InventoryFolder* find_trash_folder(const Client* cl)
+{
+    for (auto const& pair : cl->inventory_folders) {
+        if (uuid_eq(pair.second.parent_id, cl->inventory_root_id) && lower(pair.second.name) == "trash") return &pair.second;
     }
     return nullptr;
 }
+
+bool inventory_in_trash(const Client* cl, const InventoryItem& item)
+{
+    const InventoryFolder* trash = find_trash_folder(cl);
+    if (!trash) return false;
+    Uuid cur = item.folder_id;
+    for (int depth = 0; depth < 32 && !uuid_is_zero(cur); depth++) {      /* up to the root, with a loop guard */
+        if (uuid_eq(cur, trash->id)) return true;
+        auto it = cl->inventory_folders.find(uuid_str(cur));
+        if (it == cl->inventory_folders.end()) break;
+        cur = it->second.parent_id;
+    }
+    return false;
+}
+
+void inventory_forget_item(Client* cl, const Uuid& item_id)
+{
+    for (auto it = cl->inventory_items.begin(); it != cl->inventory_items.end(); ++it) {
+        if (uuid_eq(it->id, item_id)) { cl->inventory_items.erase(it); return; }
+    }
+}
+
+/* A sale type as grids spell it: a number, or "not", "orig", "copy", "contents" (LLSaleInfo). */
+static int sale_type_of(const Val* v)
+{
+    if (!v) return SALE_NOT;
+    if (v->t == Val::STR) {
+        std::string s = lower(v->s);
+        if (s.compare(0, 4, "orig") == 0) return SALE_ORIGINAL;
+        if (s.compare(0, 4, "copy") == 0) return SALE_COPY;
+        if (s.compare(0, 4, "cont") == 0) return SALE_CONTENTS;
+        return SALE_NOT;
+    }
+    return (int)val_int(v, SALE_NOT);
+}
+
+/* the fields of an item that are only repeated to the sim (see InventoryItem) */
+static void item_details(const Val* it, InventoryItem* out)
+{
+    out->desc = val_str(val_get(it, "desc"));
+    out->inv_type = (int)val_int(val_get(it, "inv_type"), -1);
+    out->flags = (uint32_t)val_int(val_get(it, "flags"), 0);
+    out->created_at = (int32_t)val_int(val_get(it, "created_at"), 0);
+
+    const Val* perms = val_get(it, "permissions");
+    if (perms) {
+        out->base_mask       = (uint32_t)val_int(val_get(perms, "base_mask"), PERM_ALL);
+        out->owner_mask      = (uint32_t)val_int(val_get(perms, "owner_mask"), PERM_ALL);
+        out->group_mask      = (uint32_t)val_int(val_get(perms, "group_mask"), 0);
+        out->everyone_mask   = (uint32_t)val_int(val_get(perms, "everyone_mask"), 0);
+        out->next_owner_mask = (uint32_t)val_int(val_get(perms, "next_owner_mask"), PERM_ALL);
+        out->creator_id = val_uuid(perms, "creator_id");
+        out->owner_id   = val_uuid(perms, "owner_id");
+        out->group_id   = val_uuid(perms, "group_id");
+    }
+    const Val* sale = val_get(it, "sale_info");
+    if (sale) {
+        out->sale_type  = sale_type_of(val_get(sale, "sale_type"));
+        out->sale_price = (int32_t)val_int(val_get(sale, "sale_price"), 0);
+    }
+}
+
 /* One FetchInventoryDescendents2 reply: {folders: [{categories: [...], items: [...]}, ...]}.
  * Queues subfolders and populates inventory tree (folders and items). */
 static void inventory_parse_reply(Client* cl, const Val* root, size_t* changed)
@@ -154,6 +239,17 @@ static void inventory_parse_reply(Client* cl, const Val* root, size_t* changed)
     for (size_t i = 0; i < folders->vals.size(); i++) {
         const Val* f = &folders->vals[i];
         Uuid parent_folder_id = val_uuid(f, "folder_id");
+
+        /* the reply lists the children of a folder, never the folder itself: the root would
+         * otherwise be unknown, and "/" could not be listed */
+        if (uuid_eq(parent_folder_id, cl->inventory_root_id) && !uuid_is_zero(parent_folder_id)
+            && cl->inventory_folders.find(uuid_str(parent_folder_id)) == cl->inventory_folders.end()) {
+            InventoryFolder root;
+            root.id = parent_folder_id;
+            root.parent_id = uuid_zero();
+            root.name = "";
+            cl->inventory_folders[uuid_str(parent_folder_id)] = root;
+        }
 
         const Val* cats = val_get(f, "categories");
         for (size_t k = 0; cats && cats->t == Val::ARR && k < cats->vals.size(); k++) {
@@ -192,21 +288,17 @@ static void inventory_parse_reply(Client* cl, const Val* root, size_t* changed)
             Uuid f_id = parent_folder_id;
             val_get_uuid(it, "folder_id", &f_id);
 
+            InventoryItem inv_item;
             InventoryItem* known_item = find_by_id(cl->inventory_items, item_id);
-            if (known_item) {
-                known_item->name = name;
-                known_item->folder_id = f_id;
-                known_item->type = type;
-                known_item->asset_id = asset_id;
-            } else {
-                InventoryItem inv_item;
-                inv_item.id = item_id;
-                inv_item.folder_id = f_id;
-                inv_item.name = name;
-                inv_item.type = type;
-                inv_item.asset_id = asset_id;
-                cl->inventory_items.push_back(inv_item);
-            }
+            if (known_item) inv_item = *known_item;
+            inv_item.id = item_id;
+            inv_item.folder_id = f_id;
+            inv_item.name = name;
+            inv_item.type = type;
+            inv_item.asset_id = asset_id;
+            item_details(it, &inv_item);
+            if (known_item) *known_item = inv_item;
+            else            cl->inventory_items.push_back(inv_item);
 
             if (type == AT_LANDMARK || inv_type == AT_LANDMARK) {
                 if (!uuid_is_zero(asset_id)) {

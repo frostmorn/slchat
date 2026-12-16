@@ -95,18 +95,18 @@ Useful keyboard controls:
 | `Page Up` / `Page Down` | Scroll chat history. |
 | `Ctrl+C` | Begin logout; a second interrupt exits immediately. |
 
-Use `/help` inside the client for the built-in command summary.
+Use `/help` inside the client for the command summary, and `/help COMMAND` (for example `/help inv`) for a command's sub-commands. Commands have short names, and those that do several things take a Unix-style sub-command (`ls`, `rm`, `add`, `go`, `req`). The design and the older spellings that still work are in [docs/commands.md](docs/commands.md).
 
 ### Chat and IM
 
 | Command | Description |
 |---|---|
 | `message` | Send a normal local-chat message. |
-| `/say TEXT` (`/s`) | Send normal local chat. |
-| `/whisper TEXT` | Send whisper chat. |
-| `/shout TEXT` | Send shout chat. |
+| `/chat say TEXT` | Send normal local chat. |
+| `/chat whisper TEXT` | Send whisper chat. |
+| `/chat shout TEXT` | Send shout chat. |
 | `/im WHO TEXT` | Send an instant message. `WHO` can be a UUID, a quoted name, or a name already seen in chat/IM. |
-| `/r TEXT` | Reply to the most recent IM sender. |
+| `/re TEXT` | Reply to the most recent IM sender. |
 
 Prefix a command with `//` to send its output to local chat instead of displaying it only in the terminal. For example, `//who`.
 
@@ -115,40 +115,55 @@ Prefix a command with `//` to send its output to local chat instead of displayin
 | Command | Description |
 |---|---|
 | `/tp REGION [X Y Z]` | Teleport to a region and optional coordinates. `Region/x/y/z` is also accepted. A saved landmark name can be used instead. |
-| `/home` | Teleport home. |
-| `/tpto WHO` | Teleport to an avatar's current region/location. |
-| `/tprequest WHO` | Send an avatar a teleport request. |
-| `/accept` | Accept the most recent teleport offer. |
+| `/tp region REGION [X Y Z]` | The same, for a region whose name starts like one of the sub-commands below. |
+| `/tp to WHO` | Teleport to an avatar's current location in this region. |
+| `/tp req WHO` | Send an avatar a teleport request. |
+| `/tp accept` | Accept the most recent teleport offer. |
+| `/tp home` | Teleport home. |
 | `/who` | List avatars seen by the client. |
-| `/nearby [DIST]` | List avatars in the current region; default distance is 30 m, and `0` lists all known in-region avatars. |
-| `/tpcrowd` | Teleport to the largest detected avatar-density cluster. |
-| `/tpcrowdnext` | Teleport to the next detected cluster. |
-| `/lscrowds` | List detected clusters and their members. |
+| `/near [DIST]` | List avatars in the current region; default distance is 30 m, and `0` lists all known in-region avatars. |
+| `/crowd ls` | List detected avatar-density clusters and their members. |
+| `/crowd go [INDEX]` | Teleport to cluster `INDEX` of that list; without one, to the largest. |
+| `/crowd next` | Teleport to the next cluster. |
 
 ### Friends
 
 | Command | Description |
 |---|---|
-| `/friendlist` | List friends. |
-| `/friend add WHO` | Add a friend. |
-| `/friend remove WHO` | Remove a friend. |
+| `/fr ls` | List friends and who is online (also a bare `/fr`). |
+| `/fr add WHO` | Add a friend. |
+| `/fr rm WHO` | Remove a friend. |
 
-`/friend`, `/friends`, and `/friendlist` are accepted as friend-list command names. Friend names and UUIDs are also used for tab completion where available.
+Friend names and UUIDs are also used for tab completion where available.
 
-### Landmarks and inventory
+### Landmarks
 
 | Command | Description |
 |---|---|
-| `/lmark list` | List saved landmarks. |
-| `/lmark add NAME [REGION/X/Y/Z]` | Save a landmark. If no location is supplied, the current location is used. |
-| `/lmark remove NAME` | Remove a saved landmark. |
-| `/lmark info NAME` | Show landmark details. |
-| `/lmark fetch` | Fetch landmarks from inventory. |
-| `/ls [PATH]` (`/lsinv`) | List inventory folder contents. |
-| `/cd [PATH]` | Change the current inventory path. |
-| `/objseek NAME` | Search inventory items and show their full paths. |
-| `/attach NAME` | Attach an inventory object by name or full path. |
-| `/detach NAME` | Detach an object by name or full path. |
+| `/mark ls` | List saved landmarks (also a bare `/mark`). |
+| `/mark add NAME [REGION/X/Y/Z]` | Save a landmark. If no location is supplied, the current location is used. |
+| `/mark rm NAME` | Remove a saved landmark. |
+| `/mark go NAME` | Teleport to a landmark. |
+| `/mark info NAME` | Show landmark details. |
+| `/mark fetch` | Fetch landmarks from inventory. |
+
+### Inventory
+
+`/inv` is about what you own, including the actions that put an item into the world. An `ITEM` is a name or a path (`/Objects/Red Cube`, or relative to the current folder); a name that several items share is refused, with their paths listed.
+
+| Command | Description |
+|---|---|
+| `/inv ls [PATH]` | List inventory folder contents. |
+| `/inv cd PATH` | Change the current inventory path. |
+| `/inv find NAME` | Search inventory items and show their full paths. |
+| `/inv rez ITEM [POSITION]` | Rez an inventory object at `POSITION` (`x y z` in the region; default 2 m ahead of you). |
+| `/inv rez prim [SHAPE] [scale=S\|X,Y,Z] [material=NAME] [POSITION]` | Make a new prim: `box` (default), `cylinder`, `prism`, `sphere`, `torus`, `tube`, `ring`; 0.5 m wood unless told otherwise. |
+| `/inv attach ITEM [POINT]` | Attach an inventory object. `POINT` is `chest`, `skull`, `left_hand`, ... or 1-55; by default where it was made for. |
+| `/inv detach ITEM` | Detach an object. |
+| `/inv give WHO ITEM` | Offer an item to an avatar. |
+| `/inv rm ITEM` | Move an item to the Trash; an item already there is deleted for good. |
+
+`/obj` (`ls`, `info`, `touch`, `sit`, `mv`, `take`, `rm`) is reserved for the objects already in the world and is not implemented yet. When the sim refuses a rez, it says so with an `[alert]` line.
 
 ### Aliases and onload
 
@@ -159,17 +174,20 @@ Prefix a command with `//` to send its output to local chat instead of displayin
 | `/alias NAME EXPANSION` | Define `/NAME`. The expansion is a command or a chat line; what follows `/NAME` is appended to it. |
 | `/unalias NAME` | Remove one. |
 
-Built-in commands cannot be redefined. Aliases may use other aliases, up to eight deep.
+Built-in commands cannot be redefined (the older spellings count). Aliases may use other aliases, up to eight deep.
 
-`~/.slchat/onload` (or `onload.txt` if there is none) holds commands and chat lines, one per line, which run once after you arrive in the world. Blank lines and lines starting with `#` are skipped. A teleport in the file holds the following lines back until it is over. The file does not wait for the inventory to load, so `/attach` in it may not find its item yet.
+`~/.slchat/onload` (or `onload.txt` if there is none) holds commands and chat lines, one per line, which run once after you arrive in the world. Blank lines and lines starting with `#` are skipped. A teleport in the file holds the following lines back until it is over. The file does not wait for the inventory to load, so `/inv attach` in it may not find its item yet.
 
 ### Region information and session
 
 | Command | Description |
 |---|---|
-| `/where` | Show the current region and position. |
-| `/parcelmedia` (`/media`) | Request the current parcel's media/music URL. |
-| `/quit` (`/exit`) | Log out and exit. |
+| `/loc` | Show the current region and position. |
+| `/land media` | Request the current parcel's media/music URL. |
+| `/scr NAME [ARGS]` | Run `~/.slchat/scripts/NAME` as a background job (see below). Bare `/scr` lists what could be run. |
+| `/scr ls` / `/scr kill PID` / `/scr scan` | List the running scripts; stop one (a second kill is SIGKILL); look in the directory again. |
+| `/help [COMMAND]` | The command summary, or one command's sub-commands. |
+| `/quit` | Log out and exit. |
 
 ## External scripting interface
 
@@ -181,7 +199,7 @@ While connected, the client creates two per-avatar files in `/tmp` (spaces and d
 For example:
 
 ```sh
-printf '%s\n' 'Hello from a script' '/where' > /tmp/slpipein_First_Last
+printf '%s\n' 'Hello from a script' '/loc' > /tmp/slpipein_First_Last
 ```
 
 Consecutive plain-text input lines are grouped into a multi-line chat message. Lines beginning with `/` are processed as commands. Input is checked during the normal client loop and is deferred while a teleport is in progress, including the lines that follow a `/tp` in the same write. An unfinished line is flushed after a short idle period, so writers may send data in chunks.
@@ -200,9 +218,9 @@ A channel is two named pipes and a Unix domain socket:
 | `/tmp/slpipeout_[Script_]Avatar_<random>` | FIFO, client to companion: displayed lines. |
 | `/tmp/slsocket_[Script_]Avatar_<random>` | Socket, both directions, one JSON object per line. |
 
-**Every `/script` launch gets a channel of its own**, also when the same script runs twice. There is also one general channel (without `Script_`) for programs you start yourself; its paths are printed at login and listed by `/ipc`.
+**Every `/scr` launch gets a channel of its own**, also when the same script runs twice. There is also one general channel (without `Script_`) for programs you start yourself; its paths are printed at login and listed by `/ipc`.
 
-- Each channel has its own input queue, current inventory folder (`/cd`) and crowd list (`/tpcrowdnext`). The avatar itself, `/r` and teleports are shared by all.
+- Each channel has its own input queue, current inventory folder (`/inv cd`) and crowd list (`/crowd next`). The avatar itself, `/re` and teleports are shared by all.
 - The output of a command goes to the channel that issued it, to the screen and to `slpipeout_First_Last`. Output of commands you type goes to no channel. Everything else (chat, IMs, notices) goes to all channels.
 - A channel is removed when its script's main process exits. What the script sent just before is still run.
 - Everything is owner-only (0600) and removed on `/quit`, Ctrl+C, SIGTERM and SIGHUP. A second Ctrl+C or a crash leaves the files in `/tmp`.
@@ -217,7 +235,7 @@ Scripts find their channel in `SL_PIPE_IN`, `SL_PIPE_OUT` and `SL_SOCKET`; they 
 # ~/.slchat/scripts/pong: answer IMs that say "ping"
 while read -r line; do
     case "$line" in
-        "[IM] "*": ping") echo "/r pong" > "$SL_PIPE_IN" ;;
+        "[IM] "*": ping") echo "/re pong" > "$SL_PIPE_IN" ;;
     esac
 done < "$SL_PIPE_OUT"
 ```
@@ -291,25 +309,26 @@ The sources are in four layers under `src/`, listed here from the bottom up. A f
 | | `xml`, `llsd`, `json` | A small XML parser; LLSD and XML-RPC values and parsers, the LLSD writer; JSON. |
 | | `output` | `say_line()`: everything the client says goes through it (screen, `//` capture, pipe log). |
 | `proto/` | `message_template.h` | Message IDs and names (generated by `tools/msg_template_to_header.py`). |
-| | `protocol` | Packet flags, chat types, IM dialogs, asset types. |
+| | `protocol` | Packet flags, chat types, IM dialogs, asset types, permission bits, attachment points, prim shapes and materials. |
 | | `circuit` | One UDP circuit: sequence numbers, acknowledgements, resends, packet framing. It does not know what a message means. |
 | | `http` | Asynchronous requests on one `curl_multi` with a completion callback per request; the blocking login POST. |
 | | `ipc` | One companion channel: FIFOs, Unix socket, line framing, bounded queues (`IPC=1`). |
 | `session/` | `client.h` | The state of a session (`Client`) and its record types. |
 | | `login` | XML-RPC login. |
 | | `send`, `recv` | Messages to the sim; reading a circuit and acting on each message. |
+| | `rez` | `/inv rez`: rez an inventory object (`RezObject`) or make a prim (`ObjectAdd`). |
 | | `events` | Chat, IMs and friend presence as structured data (`IPC=1`). |
 | | `caps` | Seed capability, event queue, friends, display-name and voice capabilities. |
-| | `teleport`, `parcel` | The teleport state machine; `/parcelmedia`. |
+| | `teleport`, `parcel` | The teleport state machine; `/land media`. |
 | | `people`, `landmarks`, `inv` | Known names, friends, region avatars and crowds; saved landmarks; the inventory crawl and path lookup. |
-| `app/` | `cmd` | Slash commands, argument parsing, tab completion. |
-| | `scripts`, `pipes` | `/script` background jobs; the `slpipein`/`slpipeout` drop boxes. |
+| `app/` | `cmd`, `invcmd` | Slash commands (the command and sub-command tables, `/help`, tab completion); `/inv`. |
+| | `scripts`, `pipes` | `/scr` background jobs; the `slpipein`/`slpipeout` drop boxes. |
 | | `aliases` | `/alias`. |
 | | `ipc` | Companion channels: routing, the socket protocol, `/ipc` (`IPC=1`). |
 | | `core` | Session lifecycle: connect, tick, logout, shutdown. |
 | | `ui`, `main` | The `ncurses` interface; options, login, and the main loop. |
 
-Other directories: `tests/unit/`, `tests/e2e/`, and `tools/` (the message template and its converter, `coverage.py`, `check_layers.py`, `ipc_test.py`).
+Other directories: `tests/unit/`, `tests/e2e/`, and `tools/` (the message template and its converter, `coverage.py`, `check_layers.py`, `ipc_test.py`, `cmd_test.py`, `complete_test.cpp`).
 
 ## Scope and limitations
 

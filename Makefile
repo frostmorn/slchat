@@ -31,7 +31,7 @@ TESTS     := $(BUILD)/unit-tests
 E2E := $(wildcard tests/e2e/test_*.py)
 
 .DEFAULT_GOAL := build
-.PHONY: all build tests unit e2e ipc-test check coverage clean help FORCE
+.PHONY: all build tests unit e2e ipc-test cmd-test complete-test check coverage clean help FORCE
 
 all: build
 
@@ -70,6 +70,18 @@ ipc-test:
 	$(MAKE) IPC=1 build
 	SLCHAT=./$(BIN) PYTHONDONTWRITEBYTECODE=1 python3 tools/ipc_test.py
 
+# The command tree, /inv rez and the rest against the fake grid, with every packet decoded against
+# tools/message_template.msg (works without the tests/ directory).
+cmd-test: $(BIN)
+	SLCHAT=./$(BIN) PYTHONDONTWRITEBYTECODE=1 python3 tools/cmd_test.py
+
+# Tab completion of the command tree, on a client library linked without a terminal.
+complete-test: $(BUILD)/complete-test
+	./$(BUILD)/complete-test
+
+$(BUILD)/complete-test: tools/complete_test.cpp $(LIB_OBJS)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ -lcurl $(LDLIBS) -o $@
+
 # The layers (base < proto < session < app) may only include downwards.
 check:
 	python3 tools/check_layers.py
@@ -90,6 +102,8 @@ help:
 	@echo "make unit      run unit tests only (no network, no grid)"
 	@echo "make e2e       run end-to-end tests (fake grid) against ./$(BIN)"
 	@echo "make ipc-test  build with IPC=1 and run tools/ipc_test.py"
+	@echo "make cmd-test  run tools/cmd_test.py: the command tree and /inv rez on the wire"
+	@echo "make complete-test  run tools/complete_test.cpp: tab completion of the commands"
 	@echo "make check     check that the source layers only depend downwards"
 	@echo "make coverage  line coverage of the sources by all tests"
 	@echo "make clean     remove build products"

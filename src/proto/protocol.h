@@ -2,6 +2,10 @@
  * dialogs, asset types.  (Message numbers are in message_template.h.) */
 #pragma once
 
+#include <stdint.h>
+#include <string>
+#include <vector>
+
 /* packet header flags */
 enum { PF_ZERO = 0x80, PF_RELIABLE = 0x40, PF_RESENT = 0x20, PF_ACK = 0x10 };
 
@@ -164,3 +168,45 @@ enum AssetType {
 };
 
 const char* asset_type_name(int type);            /* "landmark", "object", ..., "unknown" */
+
+/* ---- inventory items and objects ------------------------------------------------------------- */
+
+/* permission bits of an item or object (the masks RezObject repeats back to the sim) */
+const uint32_t PERM_TRANSFER = 0x00002000u;
+const uint32_t PERM_MODIFY   = 0x00004000u;
+const uint32_t PERM_COPY     = 0x00008000u;
+const uint32_t PERM_MOVE     = 0x00080000u;
+const uint32_t PERM_ALL      = 0x7fffffffu;
+
+/* how an inventory item is for sale (LLSaleInfo) */
+enum SaleType { SALE_NOT = 0, SALE_ORIGINAL = 1, SALE_COPY = 2, SALE_CONTENTS = 3 };
+
+/* ---- attachment points: /inv attach ITEM [POINT] ---------------------------------------------- */
+
+/* The point by its name (any case; blanks and '-' count as '_': "Left Hand", "left-hand") or by its
+ * number 1..55.  -1 when there is no such point. */
+int         attachment_point_by_name(const std::string& name);
+const char* attachment_point_name(int id);                 /* "chest", "left_hand", ...; "unknown" */
+std::vector<std::string> attachment_point_names();         /* for completion */
+
+/* ---- prims: /inv rez prim [SHAPE] ------------------------------------------------------------- */
+
+enum { PCODE_PRIM = 9 };
+
+/* what ObjectAdd calls the material of a prim */
+enum Material { MAT_STONE = 0, MAT_METAL = 1, MAT_GLASS = 2, MAT_WOOD = 3, MAT_FLESH = 4,
+                MAT_PLASTIC = 5, MAT_RUBBER = 6, MAT_LIGHT = 7 };
+
+/* The two curves that make a plain, uncut, untwisted prim (the rest of its parameters are zero
+ * on the wire), and its hole size as ObjectAdd's PathScaleY encodes it. */
+struct PrimShape {
+    const char* name;
+    uint8_t     path_curve;
+    uint8_t     profile_curve;
+    uint8_t     path_scale_y;
+};
+
+bool prim_shape_by_name(const std::string& name, PrimShape* out);      /* any case */
+int  material_by_name(const std::string& name);                        /* any case; -1: none */
+std::vector<std::string> prim_shape_names();
+std::vector<std::string> material_names();

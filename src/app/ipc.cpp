@@ -608,7 +608,7 @@ static void cmd_ipc_send(Client* cl, const std::string& arg)
 }
 
 static const SubCommandDef G_IPC_SUBCOMMANDS[] = {
-    { "send", cmd_ipc_send, false },
+    { "send", cmd_ipc_send, false, "PID|general TEXT", "say TEXT to the socket of a channel", NULL },
 };
 
 void cmd_ipc(Client* cl, const std::string& arg)

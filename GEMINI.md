@@ -11,7 +11,7 @@ The code is in four layers under `src/`, each only including its own layer and t
 - **`src/base/`**: no project dependencies. `util` (time, strings, `~/.slchat` path), `uuid`, `codec` (MD5, base64), `wire` (`Buf`/`Rd` little-endian buffers, zerocode decoding), `xml`, `llsd` (`Val`, LLSD and XML-RPC parsers, LLSD writer), `json`, `output` (`say_line`, `vlog`, the capture and tee hooks).
 - **`src/proto/`**: the protocol. `message_template.h` (generated, `MSG_*`), `protocol` (flags, chat/IM/asset enums, `asset_type_name`), `circuit` (UDP circuit; `circuit_recv` returns decoded `Message`s), `http` (`curl_multi` requests with a per-request completion callback), `ipc` (companion FIFOs and Unix socket; transport only).
 - **`src/session/`**: one session. `client.h` (`Client` and records), `login`, `send`, `recv` (message handlers), `caps` (seed, event queue, friends, names), `teleport`, `parcel`, `people`, `landmarks`, `inv`, `events` (structured events through the `Client::on_event` hook).
-- **`src/app/`**: `cmd` (command table, completion), `aliases`, `scripts`, `pipes`, `ipc` (companion channels), `core` (connect/tick/logout), `ui` (ncurses), `main`.
+- **`src/app/`**: `cmd` (command table, help, completion), `invcmd` (`/inv`), `aliases`, `scripts`, `pipes`, `ipc` (companion channels), `core` (connect/tick/logout), `ui` (ncurses), `main`.
 - **`tests/unit/`**: unit tests with a small harness (`TEST`, `CHECK`, `TEST_XFAIL`) and a fake simulator (`sim.h`) that drives `client_recv()` over loopback UDP. **`tests/e2e/`**: the real binary against a Python fake grid.
 - **`tools/`**: `message_template.msg` with its converter, `coverage.py`, `check_layers.py`.
 
@@ -60,19 +60,21 @@ For protocol identifiers, asset types, or similar numeric-to-string/string-to-nu
 3. **Dispatcher Routine**: Implement a small dispatcher/lookup function that iterates over the mapping array to resolve values cleanly without bulky `switch` statements.
 
 ### Command Table & Dispatcher Pattern
-For user slash-commands (e.g., `/ls`, `/cd`, `/tp`), follow this pattern:
-1. **Command Structure**: Define a `CommandDef` struct pairing command names/aliases with usage strings and function pointer handlers (`void (*handler)(Client* cl, const std::string& arg)`).
+For user slash-commands (e.g., `/inv`, `/tp`, `/fr`), follow this pattern:
+1. **Command Structure**: Define a `CommandDef` struct pairing command names with usage and help strings, function pointer handlers, a completer and (for compound commands) a sub-command table; a `help` of NULL marks an older spelling that still works but is neither listed nor completed (`void (*handler)(Client* cl, const std::string& arg)`).
 2. **Static Command Table**: Declare a global static command table (`G_COMMANDS`) mapping all slash commands and their aliases to their respective handler functions.
 3. **Tiny Dispatcher**: Implement a lightweight dispatcher (`client_command`) that parses the command verb and dispatches directly via the command table without large `if-else` chains.
 
 ### Subcommand Table & Dispatcher Pattern
-For commands with subcommands (e.g., `/lmark add`, `/friend add`), follow the same structural convention recursively:
-1. **Subcommand Structure**: Define a `SubCommandDef` struct pairing subcommand names/aliases with usage strings and handlers (`void (*handler)(Client* cl, const std::string& arg)`).
-2. **Static Subcommand Table**: Declare a static subcommand table (e.g., `G_LMARK_SUBCOMMANDS`, `G_FRIEND_SUBCOMMANDS`) for each compound command.
-3. **Subcommand Dispatcher**: Parse the subcommand verb and dispatch via the subcommand table to avoid nested `if-else` statements.
+For commands with subcommands (e.g., `/mark add`, `/fr add`, `/inv rez`), follow the same structural convention recursively:
+1. **Subcommand Structure**: Define a `SubCommandDef` struct pairing subcommand names/aliases with usage and help strings, handlers and argument completers (`void (*handler)(Client* cl, const std::string& arg)`).
+2. **Static Subcommand Table**: Declare a static subcommand table (e.g., `G_MARK_SUBCOMMANDS`, `G_FR_SUBCOMMANDS`, `G_INV_SUBCOMMANDS`) for each compound command.
+3. **Subcommand Dispatcher**: Dispatch with `dispatch_subcommands` (or `run_subcommand`) via the subcommand table to avoid nested `if-else` statements. `/help` and `/help COMMAND` are generated from these tables.
 
 ### Command-Dependent Autocompletion & Callback Pattern
 For tab-completion of command arguments tailored to each command:
 1. **Completion Callback Type**: Define `typedef std::vector<std::string> (*CompleteFn)(Client* cl, const std::string& arg_prefix);`.
 2. **CommandDef Extension**: Include `CompleteFn complete` in `CommandDef` to attach command-specific candidate generators (e.g., `complete_landmark`, `complete_friend`, `complete_inventory_item`).
-3. **Completion Dispatcher**: Implement `client_complete` in `src/app/cmd.cpp` which completes command verbs when before the first space, and dispatches to the matched command's `.complete` callback when completing arguments.
+3. **Completion Dispatcher**: Implement `client_complete` in `src/app/cmd.cpp` which completes command verbs when before the first space, and dispatches to the matched command's `.complete` callback (or, for a compound command, `complete_with_subcommands`) when completing arguments. A callback's candidates each complete the *whole* of `arg_prefix`; `client_complete` cuts them to the word being typed.
+
+Command names and sub-commands follow `docs/command-specification.md`: short top-level names, Unix verbs (`ls`, `rm`, `add`, `go`, `req`, `mv`) for sub-commands, and `/inv` (what you own, including `rez` and `attach`) kept apart from `/obj` (what is already in the world). `docs/commands.md` says what is implemented.

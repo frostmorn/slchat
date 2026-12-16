@@ -188,6 +188,23 @@ static void on_coarse_location(Client* cl, Rd* r)
     check_and_fetch_names(cl);
 }
 
+/* What the sim tells us when it refuses something - "no rezzing here" for one - and some other
+ * notices.  Newer sims put the notice's name in AlertInfo (the viewer looks its text up in its own
+ * tables), older ones the text in AlertData. */
+static void on_alert(Client* cl, Rd* r)
+{
+    std::string text = rd_str1(r);
+    if (!r->err && !text.empty()) say_line("[alert] %s", clean(text).c_str());
+    int n = rd_u8(r);
+    for (int i = 0; i < n && !r->err; i++) {
+        std::string key = rd_str1(r);
+        std::string params = rd_str1(r);
+        if (r->err) break;
+        say_line("[alert] %s", clean(key).c_str());
+        VLOG(cl, "alert %s params: %s", clean(key).c_str(), clean(params).c_str());
+    }
+}
+
 static void on_map_block(Client* cl, Rd* r)
 {
     rd_uuid(r); rd_u32(r);
@@ -290,6 +307,13 @@ static void handle_message(Client* cl, Circuit* c, uint32_t key, Rd* r)
     case MSG_LogoutReply:
         cl->done = true;
         break;
+    case MSG_AlertMessage: on_alert(cl, r); break;
+    case MSG_AgentAlertMessage: {
+        rd_uuid(r);                                     /* AgentID */
+        rd_u8(r);                                       /* Modal */
+        std::string m = rd_str1(r);
+        if (!r->err && !m.empty()) say_line("[alert] %s", clean(m).c_str());
+        break; }
     case MSG_OnlineNotification:  friends_notify(cl, r, true);  break;
     case MSG_OfflineNotification: friends_notify(cl, r, false); break;
     case MSG_ParcelProperties: {

@@ -63,7 +63,7 @@ void send_chat(Client* cl, const std::string& text, int type)
     send_msg(&cl->cur, MSG_ChatFromViewer, b, true);
 }
 
-void send_im(Client* cl, const Uuid& to, const std::string& text, int dialog)
+void send_im_ex(Client* cl, const Uuid& to, const std::string& text, int dialog, const Uuid& id, const Buf& bucket)
 {
     Buf b;
     agent_block(cl, b);
@@ -74,14 +74,21 @@ void send_im(Client* cl, const Uuid& to, const std::string& text, int dialog)
     put_vec3(b, cl->pos[0], cl->pos[1], cl->pos[2]);
     put_u8(b, 0);                                       /* Offline */
     put_u8(b, (uint8_t)dialog);
-    put_uuid(b, uuid_xor(cl->agent_id, to));            /* p2p session id */
+    put_uuid(b, id);                                    /* session id, or the transaction of an offer */
     put_u32(b, 0);                                      /* Timestamp */
     put_str1(b, cl->first + " " + cl->last);
     put_str2(b, utf8_trunc(text, CHAT_MAX_BYTES));
-    put_u16(b, 1); put_u8(b, 0);                        /* empty binary bucket */
+    put_u16(b, (uint16_t)bucket.size());                /* BinaryBucket */
+    b.insert(b.end(), bucket.begin(), bucket.end());
     put_u32(b, 0);                                      /* EstateBlock.EstateID */
     put_u8(b, 0);                                       /* MetaData: 0 blocks */
     send_msg(&cl->cur, MSG_ImprovedInstantMessage, b, true);
+}
+
+void send_im(Client* cl, const Uuid& to, const std::string& text, int dialog)
+{
+    Buf bucket(1, 0);                                   /* empty: one NUL */
+    send_im_ex(cl, to, text, dialog, uuid_xor(cl->agent_id, to) /* p2p session id */, bucket);
 }
 
 void send_chat_lines(Client* cl, const std::vector<std::string>& lines)
@@ -90,14 +97,19 @@ void send_chat_lines(Client* cl, const std::vector<std::string>& lines)
     for (size_t i = 0; i < messages.size(); i++) send_chat(cl, messages[i], CHAT_NORMAL);
 }
 
-void send_attach(Client* cl, const Uuid& item_id)
+void send_attach(Client* cl, const InventoryItem& item, int point)
 {
     Buf b;
     agent_block(cl, b);
-    put_uuid(b, item_id);
+    put_uuid(b, item.id);
     put_uuid(b, cl->agent_id);                          /* OwnerID */
-    put_u8(b, 0);                                       /* AttachmentPt: where the object says */
-    for (int i = 0; i < 4; i++) put_u32(b, 0);          /* ItemFlags, GroupMask, EveryoneMask, NextOwnerMask */
+    put_u8(b, (uint8_t)point);                          /* AttachmentPt: 0 = where the object says */
+    put_u32(b, item.flags);                             /* ItemFlags */
+    put_u32(b, item.group_mask);
+    put_u32(b, item.everyone_mask);
+    put_u32(b, item.next_owner_mask);
+    put_str1(b, item.name);
+    put_str1(b, item.desc);
     send_msg(&cl->cur, MSG_RezSingleAttachmentFromInv, b, true);
 }
 
@@ -107,4 +119,37 @@ void send_detach(Client* cl, const Uuid& item_id)
     put_uuid(b, cl->agent_id);
     put_uuid(b, item_id);
     send_msg(&cl->cur, MSG_DetachAttachmentIntoInv, b, true);
+}
+
+void send_give_item(Client* cl, const Uuid& to, const InventoryItem& item)
+{
+    /* as the viewer offers one: the text is the item's name, the id a new transaction, and the
+     * bucket the asset type followed by the item's id */
+    Uuid transaction = uuid_zero();
+    uuid_parse(random_hex(16).c_str(), &transaction);
+    Buf bucket;
+    put_u8(bucket, (uint8_t)item.type);
+    put_uuid(bucket, item.id);
+    send_im_ex(cl, to, item.name, IM_INVENTORY_OFFERED, transaction, bucket);
+}
+
+void send_move_item(Client* cl, const Uuid& item_id, const Uuid& folder_id)
+{
+    Buf b;
+    agent_block(cl, b);
+    put_u8(b, 0);                                       /* Stamp: keep the item's date */
+    put_u8(b, 1);                                       /* InventoryData: one block */
+    put_uuid(b, item_id);
+    put_uuid(b, folder_id);
+    put_str1(b, "");                                    /* NewName: unchanged */
+    send_msg(&cl->cur, MSG_MoveInventoryItem, b, true);
+}
+
+void send_purge_item(Client* cl, const Uuid& item_id)
+{
+    Buf b;
+    agent_block(cl, b);
+    put_u8(b, 1);                                       /* InventoryData: one block */
+    put_uuid(b, item_id);
+    send_msg(&cl->cur, MSG_RemoveInventoryItem, b, true);
 }
